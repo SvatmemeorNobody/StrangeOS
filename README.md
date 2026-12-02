@@ -55,3 +55,5 @@ StrangeOS is **source-available with owner permission required** for most Strang
 - Third-party components keep their own licenses.
 
 Read `LICENSE` and `LICENSE_SCOPE.md` before using anything.
+
+# CONTACT  Niknikdev@kovati.ru
