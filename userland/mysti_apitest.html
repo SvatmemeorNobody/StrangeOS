@@ -1,0 +1,32 @@
+<html>
+<head><title>Mysti API test</title></head>
+<body>
+<h1>Mysti API test</h1>
+<pre id="out">running</pre>
+<script>
+/* The Web API layer, exercised.
+ *
+ * Every line here prints through console.log, which the browser mirrors to the
+ * serial console -- so the test asserts on the TEXT, not on pixels. A browser
+ * that draws a page is a different claim from a browser whose JSON works.
+ */
+
+var o = { a: 1, b: "two", c: [1, 2, 3], d: true, e: null, f: 2.5 };
+var s = JSON.stringify(o);
+console.log("APIJSON " + s);
+
+var p = JSON.parse(s);
+console.log("APIPARSE " + p.a + "," + p.b + "," + p.c[2] + "," + p.d + "," + p.e + "," + p.f);
+
+localStorage.setItem("k", "v1");
+localStorage.setItem("k2", "v2");
+console.log("APISTORE " + localStorage.getItem("k") + " len=" + localStorage.length);
+
+console.log("APILOC " + location.href);
+console.log("APIUA " + navigator.userAgent);
+
+setTimeout(function () { console.log("APITIMER fired"); }, 100);
+console.log("APIDONE");
+</script>
+</body>
+</html>

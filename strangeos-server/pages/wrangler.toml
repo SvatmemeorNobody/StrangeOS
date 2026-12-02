@@ -1,0 +1,8 @@
+name = "strangeos"
+pages_build_output_dir = "."
+compatibility_date = "2026-09-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "strangeos"
+database_id = "2ec81d81-9d32-43e8-9dfb-3f77535258bc"

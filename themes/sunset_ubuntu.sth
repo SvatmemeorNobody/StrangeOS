@@ -1,0 +1,51 @@
+# Ubuntu/Yaru-style chrome, warm accent. Demonstrates the [rule] first-match
+# and a gradient wallpaper.
+
+[general]
+name=Sunset Ubuntu
+type=ubuntu
+gaps_in=10
+gaps_out=14
+
+[decoration]
+rounding=14
+shadow=on
+shadow_color=00000055
+shadow_offset=0 6
+shadow_blur=12
+
+[window]
+col.active=e95420
+col.inactive=5a5a62
+col.border=3c3c42
+col.title_bg=28282c
+col.title_text=f0f0f5
+title_height=36
+title_align=left
+buttons=right
+
+[taskbar]
+col.bg=1c1c1e
+col.border=323236
+col.icon=e6e6eb
+col.text=e6e6eb
+
+[wallpaper]
+mode=gradient
+
+[rule]
+class=shell title_height=30 rounding=4
+
+[cursor]
+style=arrow
+size=9
+color=f0f0f5
+outline=28282c
+accent=e95420
+anim=spin
+speed=1600
+
+[animation]
+windows=on
+windows_duration=300
+fade=on

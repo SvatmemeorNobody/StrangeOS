@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSS</title>
+
+<style>
+/* The properties, on one page, each one visible on its own.
+ *
+ * Everything here is a subset stated in mysti_css.h: `*`, tag, .class,
+ * tag.class and .a.b selectors, with real specificity -- classes outrank tags
+ * and later rules win a tie. */
+
+body  { color: #cfc7e8; letter-spacing: 0; }
+h2    { color: #8e6cff; }
+code  { color: #7fd6c2; }
+
+/* ---- specificity: this beats the `p` rule above even though it is later,
+        because a class outranks a tag ---- */
+p     { color: #cfc7e8; }
+p.warn{ color: #ffb454; }
+
+/* ---- .a.b needs BOTH classes. This is the shape specificity exists for. ---- */
+.note { font-weight: bold; color: #6ec7ff; }
+.note.big { font-size: 2; color: #ff6ec7; }
+
+.box {
+  width:  520px;
+  height: 64px;
+  padding: 14px;
+  background-color: #241b3a;
+  border: 2px solid #6b4fa8;
+  border-radius: 10px;
+  margin: 6px;
+}
+
+.tight { padding: 0px;  border-radius: 0px; }
+
+.dashed { border: 2px dashed #4fa87a; background-color: #14281e; }
+.dotted { border: 2px dotted #c7a24f; background-color: #2b2413; }
+.dbl    { border: 4px double #a84f6b; background-color: #2b1319; }
+
+/* text-transform: applied at DRAW time, so the document keeps its own text and
+   the title bar is not shouted along with the page. */
+.shout { text-transform: uppercase; color: #b47cff; }
+.hush  { text-transform: lowercase; color: #6ec7ff; }
+
+.tracked { letter-spacing: 4px; color: #ffd479; }
+.airy    { line-height: 2; color: #9fdc9a; }
+
+.hidden { display: none; }
+</style>
+</head>
+
+<body>
+
+<h2>Specificity</h2>
+
+<p>Ordinary paragraph text, which a bare <code>p</code> rule colours.</p>
+
+<p class="warn">This one is <code>p.warn</code> -- tag AND class. It is written
+AFTER the rule above and still wins, because a class outranks a tag however late
+it appears. That is specificity, and it is real rather than a three-way rank.</p>
+
+<h2>More than one class</h2>
+
+<p class="note">One class: <code>.note</code>, bold and blue.</p>
+
+<p class="note big">Two classes: <code>.note.big</code>. Ten plus ten specificity
+beats ten, so the size and the pink both apply.</p>
+
+<h2>Padding and margin</h2>
+
+<div class="box"></div>
+
+<div class="box tight"></div>
+
+<p>Same declared 520 by 64, but the first has 14px of padding so it is drawn 548
+by 92, while the second overrides padding to zero and is 520 by 64. Padding GROWS
+the box and margin MOVES it -- which is why the two are not the same thing and
+why padding inside the declared size would make <code>width: 560px</code> come
+out 560 wide no matter what anybody asked for.</p>
+
+<h2>Border styles</h2>
+
+<div class="box dashed"></div>
+
+<div class="box dotted"></div>
+
+<div class="box dbl"></div>
+
+<p>Solid, dashed, dotted and double. The first three are gaps in the same four
+fills rather than three separate border routines to keep in step; double is two
+lines with a gap between them.</p>
+
+<h2>text-transform</h2>
+
+<p class="shout">this paragraph is shouted by css, and the file on disk still
+says it in lower case.</p>
+
+<p class="hush">AND THIS ONE IS QUIETLY LOWER-CASED THE SAME WAY.</p>
+
+<h2>letter-spacing</h2>
+
+<p class="tracked">S P A C E D  O U T</p>
+
+<p>Letter-spacing is part of the advance rather than something painted on top,
+so a spaced-out line still wraps in the right place instead of running off the
+edge.</p>
+
+<h2>line-height</h2>
+
+<p class="airy">Leading of two, so every line after the first has a blank line
+of space above it. This is added where a new line STARTS, which is the only place
+it lands between the lines -- added once at the end it would shift the whole
+paragraph down and leave every line exactly as tight as before.</p>
+
+<h2>display: none</h2>
+
+<p class="hidden">If you can read this, display: none hid the element and
+failed to hide what was inside it.</p>
+
+<p>The paragraph above is in the file. It is not here, because the declaration
+applies to the element and everything inside it -- not just the element's own
+text.</p>
+
+<h2>Not here</h2>
+
+<p>Ids, combinators, anything needing a DOM to relate two elements, media
+queries, real fonts, percentages, floats, inline-block and images. A page using
+one of those gets the tag default, which is the honest outcome rather than a
+plausible-looking wrong answer.</p>
+
+</body>
+</html>

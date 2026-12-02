@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mysti</title>
+<style>
+  html,body{
+    margin:0;height:100%;
+    background:#08050f;
+    color:#c9b6ff;
+    font:13px/1.6 ui-monospace,Menlo,Consolas,monospace;
+    display:flex;flex-direction:column;
+    align-items:center;justify-content:center;
+    user-select:none;
+  }
+  canvas{
+    image-rendering:pixelated;
+    width:320px;height:320px;
+    display:block;
+  }
+  #word{
+    margin-top:20px;
+    font-size:24px;
+    letter-spacing:10px;
+    color:#c9b6ff;
+  }
+  #sub{
+    margin-top:6px;
+    font-size:10px;
+    letter-spacing:2px;
+    color:#3d3358;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="fb"></canvas>
+<div id="word">MYSTI</div>
+<div id="sub">64 &times; 64 &middot; software raster</div>
+
+<script>
+/* ==================================================================
+   mysti / fb.h -- tiny software rasteriser
+   primitives: rectangle, ellipse, arc, stroked path, bitmap.
+   ================================================================== */
+
+const W = 64, H = 64;
+
+const canvas = document.getElementById('fb');
+canvas.width  = W;
+canvas.height = H;
+const ctx = canvas.getContext('2d');
+const img = ctx.createImageData(W, H);
+
+/* ---- palette (RGBA) ---------------------------------------------- */
+const C_BG      = [  8,   5,  16];   /* near-black violet            */
+const C_DISC    = [ 26,  18,  46];   /* inner disc (firefox globe)   */
+const C_RING    = [110, 100, 255];   /* ensō ring (zen)              */
+const C_FLAME_O = [ 88,  52, 200];   /* outer flame (firefox)        */
+const C_FLAME_I = [190, 130, 255];   /* inner flame (firefox)        */
+const C_GLYPH   = [215, 200, 255];   /* the M                        */
+const C_SPARK   = [150, 130, 250];   /* sparkles (helium)            */
+
+/* ---- core -------------------------------------------------------- */
+function fb_pixel(x, y, c) {
+  x |= 0; y |= 0;
+  if (x < 0 || y < 0 || x >= W || y >= H) return;
+  const o = (y * W + x) * 4;
+  img.data[o]     = c[0];
+  img.data[o + 1] = c[1];
+  img.data[o + 2] = c[2];
+  img.data[o + 3] = 255;
+}
+
+function fb_flush() { ctx.putImageData(img, 0, 0); }
+
+/* ---- primitives -------------------------------------------------- */
+function render_clear(c) {
+  render_rectangle(0, 0, W, H, c);
+}
+
+function render_rectangle(x0, y0, w, h, c) {
+  for (let y = y0; y < y0 + h; y++)
+    for (let x = x0; x < x0 + w; x++)
+      fb_pixel(x, y, c);
+}
+
+function render_ellipse(cx, cy, rx, ry, c) {
+  const x0 = Math.floor(cx - rx), x1 = Math.ceil(cx + rx);
+  const y0 = Math.floor(cy - ry), y1 = Math.ceil(cy + ry);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const dx = (x - cx) / rx, dy = (y - cy) / ry;
+      if (dx * dx + dy * dy <= 1.0) fb_pixel(x, y, c);
+    }
+  }
+}
+
+/* ring with an angular gap -- the ensō brush-lift (zen) */
+function render_arc(cx, cy, r, t, gapCenter, gapHalf, c) {
+  const ri = r - t;
+  const x0 = Math.floor(cx - r), x1 = Math.ceil(cx + r);
+  const y0 = Math.floor(cy - r), y1 = Math.ceil(cy + r);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const dx = x - cx, dy = y - cy;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > r * r) continue;
+      if (d2 < ri * ri) continue;
+      let diff = Math.atan2(dy, dx) - gapCenter;
+      while (diff >  Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      if (Math.abs(diff) < gapHalf) continue;
+      fb_pixel(x, y, c);
+    }
+  }
+}
+
+/* tapered stroke along a polyline -- the flame tail (firefox) */
+function render_stroke_path(path, r0, r1, c) {
+  const n = path.length;
+  const seg = [];
+  let total = 0;
+  for (let i = 0; i < n - 1; i++) {
+    const dx = path[i + 1][0] - path[i][0];
+    const dy = path[i + 1][1] - path[i][1];
+    const l = Math.hypot(dx, dy);
+    seg.push(l);
+    total += l;
+  }
+  let walked = 0;
+  for (let i = 0; i < n - 1; i++) {
+    const x0 = path[i][0],     y0 = path[i][1];
+    const x1 = path[i + 1][0], y1 = path[i + 1][1];
+    const steps = Math.max(2, Math.ceil(seg[i] * 3));
+    for (let s = 0; s <= steps; s++) {
+      const u = s / steps;
+      const x = x0 + (x1 - x0) * u;
+      const y = y0 + (y1 - y0) * u;
+      const prog = (walked + seg[i] * u) / total;
+      const r = r0 + (r1 - r0) * prog;
+      if (r >= 0.5) render_ellipse(x, y, r, r, c);
+    }
+    walked += seg[i];
+  }
+}
+
+function render_bitmap(rows, ox, oy, c) {
+  for (let y = 0; y < rows.length; y++)
+    for (let x = 0; x < rows[y].length; x++)
+      if (rows[y][x] === '#') fb_pixel(ox + x, oy + y, c);
+}
+
+/* ==================================================================
+   mysti / logo.c
+   zen ensō  +  firefox flame  +  helium star  +  the M
+   ================================================================== */
+
+/* hard-coded font table for M (15 wide x 14 tall) */
+const GLYPH_M = [
+  "##...........##",
+  "###.........###",
+  "####.......####",
+  "##..#.....#..##",
+  "##...#...#...##",
+  "##....#.#....##",
+  "##.....#.....##",
+  "##.....#.....##",
+  "##...........##",
+  "##...........##",
+  "##...........##",
+  "##...........##",
+  "##...........##",
+  "##...........##"
+];
+
+/* firefox flame -- outer and inner paths, hugging the ensō */
+const FLAME_OUTER = [
+  [14, 44], [17, 50], [23, 55], [31, 57], [40, 56], [48, 52],
+  [55, 46], [59, 38], [60, 29], [57, 20], [52, 13], [47, 8], [44, 5]
+];
+const FLAME_INNER = [
+  [18, 45], [21, 50], [27, 53], [34, 54], [41, 53], [48, 49],
+  [53, 44], [56, 37], [57, 29], [54, 21], [50, 15]
+];
+
+/* helium 4-point star: two crossed thin ellipses */
+function sparkle(cx, cy, r, c) {
+  render_ellipse(cx, cy, r * 0.20, r, c);
+  render_ellipse(cx, cy, r, r * 0.20, c);
+}
+
+const CX = 31.5, CY = 31.5;
+
+render_clear(C_BG);
+render_ellipse(CX, CY, 22.0, 22.0, C_DISC);
+render_arc    (CX, CY, 26.0, 2.5, -1.10, 0.45, C_RING);
+render_stroke_path(FLAME_OUTER, 3.5, 0.5, C_FLAME_O);
+render_stroke_path(FLAME_INNER, 2.2, 0.3, C_FLAME_I);
+sparkle(12.0, 12.0, 4.0, C_SPARK);
+sparkle(12.0, 50.0, 2.5, C_SPARK);
+render_bitmap(GLYPH_M, 24, 25, C_GLYPH);
+fb_flush();
+
+/* the framebuffer is also the tab icon */
+const icon = document.createElement('link');
+icon.rel  = 'icon';
+icon.href = canvas.toDataURL('image/png');
+document.head.appendChild(icon);
+</script>
+</body></html>

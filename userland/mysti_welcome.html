@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Mysti</title>
+<style>
+  body { background:#0a0e14; color:#e6edf3; font-family:monospace; margin:18px; }
+  h1 { color:#7aa2f7; text-shadow: 2px 2px 0 #2a1a4a; }
+  .banner {
+    height: 54px; border-radius: 10px; margin: 0 0 14px 0; padding: 10px 14px;
+    background: linear-gradient(90deg, #1d2a3a, #0a0e14);
+    box-shadow: 5px 5px 12px #000000;
+    color: #c9d6e4;
+  }
+  .card {
+    background:#131b25; border:1px solid #263241; border-radius:9px;
+    padding:8px 11px; margin:6px 0; width:420px;
+    box-shadow: inset 0 0 14px #16233a, 3px 3px 8px #000000;
+  }
+  .ok   { color:#4fc46b; }
+  .part { color:#f5a13b; }
+  .bad  { color:#e8574c; }
+  .d { color:#7387a0; }
+  td { padding-right:14px; }
+</style>
+</head>
+<body>
+
+<h1>Mysti</h1>
+<div class="banner">linear-gradient, box-shadow, border-radius, text-shadow</div>
+<p class="d">Everything below is a real file on the data partition. Paths are
+relative to /MYSTI/.</p>
+
+<div class="card">inset + outer box-shadow, on a rounded panel</div>
+
+<table>
+
+<tr><td><b>/MYSTI/GUIDE.HTML</b></td>
+    <td class="ok">works</td>
+    <td class="d">how to drive this browser</td></tr>
+
+<tr><td><b>/MYSTI/WELCOME.HTML</b></td>
+    <td class="ok">works</td>
+    <td class="d">this page</td></tr>
+
+<tr><td><b>/MYSTI/TETRIS.HTML</b></td>
+    <td class="part">partial</td>
+    <td class="d">SVG board, 7-bag piece order. Plays ITSELF &mdash; not
+        interactive yet: the event model exists but nothing feeds it keys.
+        Watch <b>filled n/200</b> under the board: it should reach 200.</td></tr>
+
+<tr><td><b>/MYSTI/JSDEMO.HTML</b></td>
+    <td class="ok">works</td>
+    <td class="d">smallest JavaScript that produces output</td></tr>
+
+<tr><td><b>/MYSTI/LOGO.HTML</b></td>
+    <td class="bad">no</td>
+    <td class="d">its script fails to parse &mdash; a real interpreter bug,
+        still open</td></tr>
+
+<tr><td><b>/MYSTI/SVG.HTML</b></td>
+    <td class="ok">works</td>
+    <td class="d">every SVG shape the renderer supports</td></tr>
+
+<tr><td><b>/MYSTI/BOXES.HTML</b></td>
+    <td class="ok">works</td>
+    <td class="d">borders, padding, background colours</td></tr>
+
+<tr><td><b>/MYSTI/CSS.HTML</b></td>
+    <td class="ok">works</td>
+    <td class="d">selectors, inheritance, specificity</td></tr>
+
+<tr><td><b>/MYSTI/CSS2.HTML</b></td>
+    <td class="ok">works</td>
+    <td class="d">more selectors</td></tr>
+
+<tr><td><b>/MYSTI/VISUAL.HTML</b></td>
+    <td class="ok">works</td>
+    <td class="d">text, spacing, the window chrome</td></tr>
+
+</table>
+
+<p><a href="/HOME/HI.HTML">/HOME/HI.HTML</a> &mdash; a local file on the
+data partition. <b>Tab</b> moves to the next link, <b>Enter</b> opens it.</p>
+
+<h2>Keyboard</h2>
+<p class="d">The browser has the keyboard. Pages do not, yet.
+<b>document.onkey</b> works and is proven &mdash; <span class="ok">x=5, key 3,
+x=15, x=25</span> &mdash; but no code in mysti.c calls it yet, so a page cannot
+see a keystroke. That is the one thing standing between these pages and being
+interactive.</p>
+
+<h2>Rendering, and why a page looks the way it does</h2>
+<p class="d">This renderer has a simple box model. A div with no width is as wide
+as its parent, so text and full-width blocks are reliable. It has never been
+asked to size a box from an inline style, so <span class="bad">width:</span> on a
+span is not something to rely on. SVG works, because SVG shapes carry their own
+geometry.</p>
+
+</body>
+</html>

@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Renderer guide</title>
+</head>
+<body>
+
+<h1>Renderer guide</h1>
+
+<p>Every construct the parser understands, on one page. If something here looks
+wrong, the bug is in the renderer rather than in the page.</p>
+
+<h2>Block elements</h2>
+
+<p>A paragraph. It wraps at the window edge, and a word longer than the line is
+split rather than allowed to run off the screen.</p>
+
+<p>A second paragraph, to show that paragraphs do not run into each other.</p>
+
+<div>A div, which behaves like a paragraph here.</div>
+
+<br>
+
+<hr>
+
+<h2>Inline elements</h2>
+
+<p>Plain text with <b>bold</b>, <i>italic</i>, <em>em</em>, <strong>strong</strong>
+and a <a href="WELCOME.HTML">link</a> in the middle of a sentence.</p>
+
+<h2>Lists</h2>
+
+<ul>
+<li>first unordered item</li>
+<li>second unordered item</li>
+<li>third unordered item</li>
+</ul>
+
+<ol>
+<li>first ordered item</li>
+<li>second ordered item</li>
+</ol>
+
+<h2>Preformatted</h2>
+
+<pre>
+int main(void) {
+    /* spacing and breaks are kept */
+    return 0 &mdash; ok;
+}
+</pre>
+
+<p>Inline <code>code</code> in a sentence.</p>
+
+<h2>Blockquote</h2>
+
+<blockquote>
+Indented and dimmer than the body text, which is the only difference a
+blockquote gets here.
+</blockquote>
+
+<h2>Tables</h2>
+
+<table>
+<tr><td>tag</td><td>shape</td><td>size</td></tr>
+<tr><td>h1</td><td>block</td><td>large</td></tr>
+<tr><td>li</td><td>block</td><td>bullet</td></tr>
+<tr><td>code</td><td>inline</td><td>normal</td></tr>
+</table>
+
+<h2>Entities</h2>
+
+<p>&amp; &lt; &gt; &quot; &nbsp; &copy; &reg; &deg; &bull; &middot;
+&times; &divide; &plusmn; &micro; &para; &hellip; &mdash; &ndash; &laquo;
+&raquo; &lsquo; &rsquo; &trade; &euro; &sect; &#65; &#66; &#67;</p>
+
+<p>Unknown entities are passed through as written, and a codepoint outside
+printable ASCII becomes a space rather than a control character.</p>
+
+<h3>Heading three</h3>
+<h4>Heading four</h4>
+<h5>Heading five</h5>
+<h6>Heading six</h6>
+
+<h2>An image</h2>
+
+<p><img src="logo.png" alt="the Mysti mark, which this browser cannot decode"></p>
+
+<hr>
+
+<p>That is the whole supported set. Anything not on this page is not
+implemented, and the parser says so rather than guessing.</p>
+
+</body>
+</html>

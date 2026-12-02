@@ -1,0 +1,127 @@
+# StrangeOS Paper -- the drafting surface.
+#
+# A transcription of strangeospaper.html into the .sth format: ruled paper,
+# ink chrome, brass accents, hard 6px cut-out shadows, 2px ink borders,
+# 4px corners, square outlined window buttons, a brass rule across the top
+# of the taskbar. Every key here is applied by the renderer.
+
+[general]
+name=StrangeOS Paper
+type=ubuntu
+gaps_in=0
+gaps_out=0
+
+[decoration]
+rounding=4
+shadow=on
+shadow_color=3B3934
+shadow_offset=6 6
+shadow_blur=0
+
+[window]
+col.active=C08A2E
+col.inactive=1C1A17
+col.border=1C1A17
+col.bg=EDE6D6
+col.title_bg=1C1A17
+col.title_text=EDE6D6
+col.text=1C1A17
+col.text_dim=6B675E
+col.danger=B4462E
+border_size=2
+title_height=30
+title_align=left
+title_ticks=on
+buttons=right
+button_style=square
+menu_style=floating
+
+[panel]
+col.bg=EDE6D6
+col.border=1C1A17
+col.text=1C1A17
+col.text_dim=6B675E
+
+[tiles]
+col.bg=EDE6D6
+col.focus=C08A2E
+
+[taskbar]
+col.bg=1C1A17
+col.border=C08A2E
+col.icon=C08A2E
+col.text=EDE6D6
+col.entry=1C1A17
+height=48
+border_h=2
+
+[wallpaper]
+mode=solid
+solid=EDE6D6
+style=ruled
+grid=28
+col.grid=1C1A170F
+crease=on
+
+[login]
+style=0
+col.bg=EDE6D6
+col.bg2=E4DCC8
+col.panel_bg=F6F0E2
+col.panel_border=1C1A17
+col.text=1C1A17
+col.text_dim=6B675E
+col.input_bg=EFE8D8
+col.input_border=3B3934
+col.accent=C08A2E
+title=StrangeOS
+subtitle=Sign in to your paper desktop
+card_radius=6
+field_radius=4
+button_radius=4
+
+[rule]
+class=editor title_height=26
+class=strangeshell title_height=26
+class=files title_height=26
+
+[cursor]
+style=custom
+size=8
+color=1C1A17
+outline=3B3934
+accent=C08A2E
+anim=sway
+speed=1100
+hotspot=0,0
+# 1:1 Pixel-Art Silverpoint Stylus (8x18 grid)
+# Maps the helical twist and tapered point from reference photo
+shape=pixel 0 0 fill
+shape=pixel 1 1 outline
+shape=pixel 1 2 fill
+shape=pixel 2 3 accent
+shape=pixel 2 4 fill
+shape=pixel 3 5 outline
+shape=pixel 3 6 accent
+shape=pixel 3 7 fill
+shape=pixel 4 8 outline
+shape=pixel 4 9 accent
+shape=pixel 4 10 fill
+shape=pixel 5 11 outline
+shape=pixel 5 12 accent
+shape=pixel 5 13 fill
+shape=pixel 6 14 outline
+shape=pixel 6 15 accent
+shape=pixel 6 16 fill
+shape=pixel 7 17 outline
+
+[super_anim]
+login_reveal=/THEMES/PAPER_FOLD.STA
+physics=on
+quality=full
+
+[animation]
+windows=on
+windows_duration=320
+border=on
+fade=on

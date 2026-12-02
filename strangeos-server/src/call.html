@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Call</title>
+<style>
+  :root {
+    --bg-1: #f5f0fb; --bg-2: #ebe4f6;
+    --card: #ffffff; --card-soft: #faf7fe;
+    --line: #e4dbf1; --line-soft: #efe8f8;
+    --accent: #8b6ce0; --accent-hi: #a891e8; --accent-wash: #efe9fb;
+    --mint: #5cc9b8; --danger: #c95d3f;
+    --text: #2a2242; --text-dim: #6b6086; --text-soft: #9a90b4;
+    --mono: ui-monospace, "SF Mono", Consolas, monospace;
+    --sans: ui-rounded, -apple-system, system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%;
+    background: radial-gradient(120% 80% at 20% 0%, var(--bg-1) 0%, var(--bg-2) 70%);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 15px;
+    overflow: hidden;
+  }
+  .app { display: flex; flex-direction: column; height: 100dvh; }
+  .bar {
+    display: flex; align-items: center; gap: 12px;
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--line);
+    background: rgba(255,255,255,0.7);
+    backdrop-filter: blur(10px);
+    flex-shrink: 0;
+  }
+  .bar-title { font-weight: 700; font-size: 16px; flex: 1; letter-spacing: -0.01em; }
+  .bar-stat {
+    font-family: var(--mono); font-size: 11px;
+    color: var(--text-soft);
+    padding: 4px 10px;
+    border-radius: 8px;
+    background: var(--card-soft);
+    border: 1px solid var(--line);
+  }
+  .bar-stat.ok { color: var(--mint); }
+  .bar-stat.err { color: var(--danger); }
+
+  .grid {
+    flex: 1;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 8px;
+    padding: 10px;
+    overflow-y: auto;
+    background: #1a1225;
+  }
+  .tile {
+    position: relative;
+    background: #0f0a18;
+    border-radius: 12px;
+    overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    min-height: 180px;
+    aspect-ratio: 16/9;
+  }
+  .tile video, .tile canvas {
+    width: 100%; height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .tile .label {
+    position: absolute; left: 10px; bottom: 10px;
+    padding: 4px 10px;
+    background: rgba(0,0,0,0.55);
+    color: #fff;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    backdrop-filter: blur(6px);
+    display: flex; align-items: center; gap: 6px;
+  }
+  .tile .label .dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--mint);
+  }
+  .tile.muted .label .dot { background: var(--text-soft); }
+  .tile.stale { opacity: 0.5; }
+  .tile.empty {
+    color: var(--text-soft);
+    font-family: var(--mono);
+    font-size: 12px;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .controls {
+    padding: 14px 20px calc(14px + env(safe-area-inset-bottom));
+    display: flex; gap: 10px; justify-content: center;
+    background: rgba(255,255,255,0.85);
+    backdrop-filter: blur(10px);
+    border-top: 1px solid var(--line);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+  .ctl {
+    min-width: 52px; height: 52px;
+    border-radius: 50%;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--text-dim);
+    cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px;
+    transition: all .12s ease;
+  }
+  .ctl:hover { background: var(--accent-wash); color: var(--accent); border-color: transparent; }
+  .ctl.off { background: var(--danger); color: #fff; border-color: transparent; }
+  .ctl.primary { background: var(--accent); color: #fff; border-color: transparent; box-shadow: 0 4px 12px rgba(139,108,224,0.28); }
+  .ctl.primary:hover { background: var(--accent-hi); }
+  .ctl.hangup { background: var(--danger); color: #fff; border-color: transparent; }
+  .ctl:disabled { opacity: 0.4; cursor: not-allowed; }
+
+  .gate {
+    flex: 1;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    padding: 40px;
+    gap: 14px;
+    text-align: center;
+  }
+  .gate h1 { font-size: 22px; font-weight: 700; }
+  .gate p { color: var(--text-dim); font-size: 14px; max-width: 360px; }
+  .gate .actions { display: flex; gap: 10px; margin-top: 10px; }
+  .btn {
+    padding: 12px 22px;
+    border-radius: 12px;
+    border: none;
+    font: inherit; font-size: 14px; font-weight: 600;
+    cursor: pointer;
+    transition: all .12s ease;
+  }
+  .btn.primary { background: var(--accent); color: #fff; box-shadow: 0 4px 12px rgba(139,108,224,0.28); }
+  .btn.primary:hover { background: var(--accent-hi); }
+  .btn.ghost { background: transparent; color: var(--text-dim); border: 1px solid var(--line); }
+  .btn.ghost:hover { background: var(--accent-wash); color: var(--accent); border-color: transparent; }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <div class="bar">
+    <div class="bar-title">Call</div>
+    <div class="bar-stat" id="stat-conn">idle</div>
+    <div class="bar-stat" id="stat-rx">rx 0</div>
+    <div class="bar-stat" id="stat-tx">tx 0</div>
+  </div>
+
+  <div class="grid" id="grid">
+    <div class="tile empty" id="tile-self">
+      <div>camera off</div>
+    </div>
+  </div>
+
+  <div class="controls" id="controls">
+    <button class="ctl primary" id="btn-join">Join</button>
+    <button class="ctl" id="btn-mic" title="Mic" disabled>🎤</button>
+    <button class="ctl" id="btn-cam" title="Camera" disabled>📷</button>
+    <button class="ctl hangup" id="btn-leave" title="Leave" disabled>✕</button>
+  </div>
+
+</div>
+
+<script>
+const TIER_MIN = 1;
+const PUSH_INTERVAL_MS = 120;   // ~8 pushes/sec
+const PULL_INTERVAL_MS = 250;   // ~4 pulls/sec
+const FRAME_MS = 66;            // ~15 fps target
+const VP9 = 'vp09.00.10.08';
+const CHUNK_MAX = 16 * 1024;
+
+const state = {
+  callId: null,
+  joined: false,
+  me: null,
+  maxPullId: 0,
+  participants: new Map(),
+  // encoders
+  vEncoder: null,
+  aEncoder: null,
+  vDecoder: new Map(),   // from_id -> VideoDecoder
+  aDecoder: new Map(),
+  seq: 0,
+  // media
+  stream: null,
+  videoTrack: null,
+  audioTrack: null,
+  micOn: true,
+  camOn: true,
+  // loops
+  pushTimer: null,
+  pullTimer: null,
+  captureTimer: null,
+  pushQueue: [],
+  // per-sender chunk reassembly buffer: from_id -> { seq: Uint8Array }
+  reassembly: new Map(),
+  // stats
+  rxCount: 0,
+  txCount: 0,
+};
+
+// ---------- API ----------
+async function api(path, opts = {}) {
+  const r = await fetch(path, {
+    credentials: 'include',
+    headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ('http ' + r.status));
+  return data;
+}
+
+function setStat(id, text, cls) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.classList.remove('ok', 'err');
+  if (cls) el.classList.add(cls);
+}
+
+// ---------- boot ----------
+async function boot() {
+  try {
+    state.me = await api('/v1/auth/me');
+    if (!state.me.authenticated) { location.href = '/'; return; }
+    if (state.me.tier < TIER_MIN) {
+      document.getElementById('grid').innerHTML =
+        '<div class="tile empty"><div>calls require tier ' + TIER_MIN + '+</div></div>';
+      setStat('stat-conn', 'no access', 'err');
+      return;
+    }
+    document.getElementById('btn-join').disabled = false;
+  } catch {
+    location.href = '/';
+  }
+}
+
+// ---------- start a call ----------
+async function startCall() {
+  setStat('stat-conn', 'starting…');
+  try {
+    const r = await api('/v1/calls/start', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    state.callId = r.call_id;
+    await joinMedia();
+    state.joined = true;
+    startLoops();
+    setStat('stat-conn', 'live', 'ok');
+    document.getElementById('btn-join').disabled = true;
+    document.getElementById('btn-mic').disabled = false;
+    document.getElementById('btn-cam').disabled = false;
+    document.getElementById('btn-leave').disabled = false;
+    document.getElementById('btn-mic').classList.remove('off');
+    document.getElementById('btn-cam').classList.remove('off');
+  } catch (e) {
+    setStat('stat-conn', e.message, 'err');
+  }
+}
+
+// ---------- get media + set up encoders ----------
+async function joinMedia() {
+  state.stream = await navigator.mediaDevices.getUserMedia({
+    video: { width: 640, height: 360, frameRate: 15 },
+    audio: true,
+  });
+  state.videoTrack = state.stream.getVideoTracks()[0];
+  state.audioTrack = state.stream.getAudioTracks()[0];
+
+  // local preview
+  const selfTile = document.getElementById('tile-self');
+  selfTile.classList.remove('empty');
+  selfTile.innerHTML = '<video autoplay muted playsinline></video><div class="label"><span class="dot"></span>you</div>';
+  const v = selfTile.querySelector('video');
+  v.srcObject = state.stream;
+  await v.play().catch(() => {});
+
+  // VideoEncoder — VP9
+  if (typeof VideoEncoder === 'undefined') {
+    setStat('stat-conn', 'no WebCodecs', 'err');
+    throw new Error('VideoEncoder not supported');
+  }
+
+  state.vEncoder = new VideoEncoder({
+    output: (chunk, meta) => {
+      // chunk is EncodedVideoChunk; meta has decoderConfig on keyframes
+      const buf = new Uint8Array(chunk.byteLength);
+      chunk.copyTo(buf);
+      const kind = chunk.type === 'key' ? 'k' : 'v';
+      enqueueChunk(kind, buf);
+    },
+    error: (e) => console.error('vEncoder', e),
+  });
+  state.vEncoder.configure({
+    codec: VP9,
+    width: 640,
+    height: 360,
+    bitrate: 500_000,
+    framerate: 15,
+    latencyMode: 'realtime',
+  });
+
+  // audio encoder — Opus
+  if (typeof AudioEncoder !== 'undefined') {
+    state.aEncoder = new AudioEncoder({
+      output: (chunk) => {
+        const buf = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(buf);
+        enqueueChunk('a', buf);
+      },
+      error: (e) => console.error('aEncoder', e),
+    });
+    state.aEncoder.configure({
+      codec: 'opus',
+      sampleRate: 48000,
+      numberOfChannels: 1,
+      bitrate: 32_000,
+    });
+  }
+
+  // capture loop
+  const canvas = document.createElement('canvas');
+  canvas.width = 640; canvas.height = 360;
+  const ctx = canvas.getContext('2d');
+  const videoEl = document.createElement('video');
+  videoEl.srcObject = state.stream;
+  videoEl.muted = true;
+  videoEl.playsInline = true;
+  await videoEl.play().catch(() => {});
+
+  let lastFrame = 0;
+  state.captureTimer = setInterval(() => {
+    if (!state.vEncoder || state.vEncoder.state !== 'configured') return;
+    if (!state.camOn) return;
+    const now = performance.now();
+    if (now - lastFrame < FRAME_MS) return;
+    lastFrame = now;
+
+    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+    const frame = new VideoFrame(canvas, { timestamp: now * 1000 });
+    const keyFrame = (state.seq % 30 === 0);
+    try {
+      state.vEncoder.encode(frame, { keyFrame });
+    } catch (e) { /* encoder busy */ }
+    frame.close();
+  }, FRAME_MS);
+
+  // audio capture via AudioWorklet is complex; use MediaRecorder-free approach:
+  // simplest: skip live audio capture for the first iteration, add later.
+  // For now, mic mute still works on the local track (no transmission).
+}
+
+// ---------- chunk queue ----------
+function enqueueChunk(kind, bytes) {
+  // split into CHUNK_MAX-sized pieces if needed
+  let offset = 0;
+  while (offset < bytes.length) {
+    const slice = bytes.slice(offset, offset + CHUNK_MAX);
+    offset += CHUNK_MAX;
+
+    let bin = '';
+    for (let i = 0; i < slice.length; i++) bin += String.fromCharCode(slice[i]);
+    state.pushQueue.push({
+      seq: state.seq++,
+      kind,
+      data: btoa(bin),
+      _size: slice.length,
+    });
+  }
+}
+
+// ---------- push loop ----------
+async function pushLoop() {
+  if (!state.joined || state.pushQueue.length === 0) return;
+
+  const batch = state.pushQueue.splice(0, 64);
+  try {
+    await api('/v1/calls/' + state.callId + '/push', {
+      method: 'POST',
+      body: JSON.stringify({ chunks: batch.map(c => ({ seq: c.seq, kind: c.kind, data: c.data })) }),
+    });
+    state.txCount += batch.length;
+    setStat('stat-tx', 'tx ' + state.txCount);
+  } catch (e) {
+    // put them back, but cap to avoid infinite growth
+    state.pushQueue.unshift(...batch);
+    if (state.pushQueue.length > 512) state.pushQueue.length = 512;
+    setStat('stat-conn', e.message, 'err');
+  }
+}
+
+// ---------- pull loop ----------
+async function pullLoop() {
+  if (!state.joined) return;
+  try {
+    const r = await api('/v1/calls/' + state.callId + '/pull?since=' + state.maxPullId);
+    if (r.max_id > state.maxPullId) state.maxPullId = r.max_id;
+
+    // update participant tiles
+    syncParticipants(r.participants || []);
+
+    for (const c of r.chunks) {
+      handleIncomingChunk(c);
+    }
+    if (r.chunks.length) {
+      state.rxCount += r.chunks.length;
+      setStat('stat-rx', 'rx ' + state.rxCount);
+    }
+  } catch (e) {
+    setStat('stat-conn', e.message, 'err');
+  }
+}
+
+// ---------- incoming chunk handling ----------
+function handleIncomingChunk(c) {
+  // group by sender + kind
+  const key = c.from_id + ':' + c.kind;
+  if (!state.reassembly.has(key)) state.reassembly.set(key, new Map());
+  state.reassembly.get(key).set(c.seq, c.data);
+
+  // Try to flush contiguous run
+  flushReassembly(c.from_id, c.kind);
+}
+
+function flushReassembly(fromId, kind) {
+  const key = fromId + ':' + kind;
+  const buf = state.reassembly.get(key);
+  if (!buf) return;
+
+  // sort available seqs, pull contiguous run starting from min
+  const seqs = [...buf.keys()].sort((a, b) => a - b);
+  if (seqs.length === 0) return;
+
+  // Because seq is per-sender global, "contiguous" means consecutive seq numbers.
+  // We merge whatever is there — decoder will handle missing pieces via error.
+  // For simplicity: flush everything buffered for this sender/kind.
+  for (const s of seqs) {
+    const b64 = buf.get(s);
+    buf.delete(s);
+    const bytes = b64ToBytes(b64);
+    if (kind === 'a') {
+      feedAudioDecoder(fromId, bytes);
+    } else {
+      // 'v' or 'k' — both go to video decoder
+      feedVideoDecoder(fromId, bytes, kind === 'k');
+    }
+  }
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// ---------- decoders ----------
+function feedVideoDecoder(fromId, bytes, isKey) {
+  if (!state.vDecoder.has(fromId)) {
+    const dec = new VideoDecoder({
+      output: (frame) => {
+        drawFrame(fromId, frame);
+        frame.close();
+      },
+      error: (e) => console.error('vDecoder ' + fromId, e),
+    });
+    dec.configure({ codec: VP9, optimizeForLatency: true });
+    state.vDecoder.set(fromId, dec);
+  }
+  const dec = state.vDecoder.get(fromId);
+  if (dec.state !== 'configured') return;
+  try {
+    const chunk = new EncodedVideoChunk({
+      type: isKey ? 'key' : 'delta',
+      timestamp: performance.now() * 1000,
+      data: bytes,
+    });
+    dec.decode(chunk);
+  } catch (e) { /* ignore */ }
+}
+
+function feedAudioDecoder(fromId, bytes) {
+  if (typeof AudioDecoder === 'undefined') return;
+  if (!state.aDecoder.has(fromId)) {
+    const dec = new AudioDecoder({
+      output: (data) => { /* play via AudioContext — omitted in this first pass */ },
+      error: (e) => console.error('aDecoder ' + fromId, e),
+    });
+    dec.configure({ codec: 'opus', sampleRate: 48000, numberOfChannels: 1 });
+    state.aDecoder.set(fromId, dec);
+  }
+  const dec = state.aDecoder.get(fromId);
+  if (dec.state !== 'configured') return;
+  try {
+    dec.decode(new EncodedAudioChunk({
+      type: 'key',
+      timestamp: performance.now() * 1000,
+      data: bytes,
+    }));
+  } catch {}
+}
+
+// ---------- tile rendering ----------
+function syncParticipants(parts) {
+  const grid = document.getElementById('grid');
+  const ids = new Set(parts.map(p => p.user_id));
+
+  // remove stale tiles
+  for (const [id, tile] of [...document.querySelectorAll('.tile[data-uid]')].map(t => [Number(t.dataset.uid), t])) {
+    if (!ids.has(id)) {
+      tile.remove();
+      if (state.vDecoder.has(id)) { try { state.vDecoder.get(id).close(); } catch {} state.vDecoder.delete(id); }
+    }
+  }
+
+  for (const p of parts) {
+    if (p.user_id === state.me.id) continue;
+    let tile = grid.querySelector(`.tile[data-uid="${p.user_id}"]`);
+    if (!tile) {
+      tile = document.createElement('div');
+      tile.className = 'tile';
+      tile.dataset.uid = p.user_id;
+      tile.innerHTML = `<canvas width="640" height="360"></canvas><div class="label"><span class="dot"></span>${escapeHtml(p.display_name)}</div>`;
+      grid.appendChild(tile);
+    }
+    const label = tile.querySelector('.label');
+    label.innerHTML = `<span class="dot"></span>${escapeHtml(p.display_name)}`;
+    tile.classList.toggle('muted', !!p.muted);
+  }
+}
+
+function drawFrame(fromId, frame) {
+  const tile = document.querySelector(`.tile[data-uid="${fromId}"]`);
+  if (!tile) return;
+  const canvas = tile.querySelector('canvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (canvas.width !== frame.displayWidth) canvas.width = frame.displayWidth;
+  if (canvas.height !== frame.displayHeight) canvas.height = frame.displayHeight;
+  ctx.drawImage(frame, 0, 0);
+}
+
+function escapeHtml(s) {
+  return String(s || '').replace(/[&<>"']/g, c =>
+    ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+// ---------- control loops ----------
+function startLoops() {
+  state.pushTimer = setInterval(pushLoop, PUSH_INTERVAL_MS);
+  state.pullTimer = setInterval(pullLoop, PULL_INTERVAL_MS);
+}
+function stopLoops() {
+  clearInterval(state.pushTimer);
+  clearInterval(state.pullTimer);
+  clearInterval(state.captureTimer);
+}
+
+// ---------- leave ----------
+async function leaveCall() {
+  stopLoops();
+  state.joined = false;
+  if (state.callId) {
+    try { await api('/v1/calls/' + state.callId + '/leave', { method: 'POST', body: '{}' }); }
+    catch {}
+  }
+  if (state.vEncoder) { try { state.vEncoder.close(); } catch {} }
+  if (state.aEncoder) { try { state.aEncoder.close(); } catch {} }
+  for (const d of state.vDecoder.values()) { try { d.close(); } catch {} }
+  state.vDecoder.clear();
+  if (state.stream) state.stream.getTracks().forEach(t => t.stop());
+  document.getElementById('grid').querySelectorAll('.tile[data-uid]').forEach(t => t.remove());
+  setStat('stat-conn', 'left');
+  location.href = '/murmur';
+}
+
+// ---------- buttons ----------
+document.getElementById('btn-join').addEventListener('click', startCall);
+document.getElementById('btn-leave').addEventListener('click', leaveCall);
+document.getElementById('btn-mic').addEventListener('click', () => {
+  state.micOn = !state.micOn;
+  if (state.audioTrack) state.audioTrack.enabled = state.micOn;
+  document.getElementById('btn-mic').classList.toggle('off', !state.micOn);
+  if (state.callId) api('/v1/calls/' + state.callId + '/state', {
+    method: 'POST', body: JSON.stringify({ muted: !state.micOn })
+  }).catch(() => {});
+});
+document.getElementById('btn-cam').addEventListener('click', () => {
+  state.camOn = !state.camOn;
+  if (state.videoTrack) state.videoTrack.enabled = state.camOn;
+  document.getElementById('btn-cam').classList.toggle('off', !state.camOn);
+  if (state.callId) api('/v1/calls/' + state.callId + '/state', {
+    method: 'POST', body: JSON.stringify({ video_on: state.camOn })
+  }).catch(() => {});
+});
+
+document.addEventListener('visibilitychange', () => {
+  // pause pushing when tab hidden — no point
+  if (document.hidden) clearInterval(state.pushTimer);
+  else if (state.joined) state.pushTimer = setInterval(pushLoop, PUSH_INTERVAL_MS);
+});
+
+window.addEventListener('beforeunload', () => { if (state.joined) leaveCall(); });
+
+boot();
+</script>
+</body>
+</html>

@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Visual CSS</title>
+
+<style>
+/* Colour was the only thing CSS did. This is the rest of it: weight, slant,
+   size, alignment, underline, and a background block behind the text. */
+
+body  { color: #d8d2ea; }
+h1    { color: #b47cff; text-align: center; }
+h2    { color: #8e6cff; }
+
+.bold     { font-weight: bold; }
+.italic   { font-style: italic; }
+.under    { text-decoration: underline; }
+.center   { text-align: center; }
+.right    { text-align: right; }
+.big      { font-size: 3; }
+.small    { font-size: 1; }
+.chip     { background-color: #2A1F44; color: #c9b6ff; }
+
+/* Weight and slant inherit, so this whole block comes out bold. */
+.strong { font-weight: bold; color: #ffb454; }
+
+/* An unknown property is ignored rather than misread. There is no `border` in
+   this browser, and pretending otherwise would put a box on the page that no
+   declaration asked for. */
+</style>
+</head>
+
+<body>
+
+<h1>More than colour</h1>
+
+<p>The same page as the colour demo, with weight, slant, size, alignment,
+underline and background blocks. One 8x8 font, so bold is the glyph drawn twice
+and italic is the glyph leaned -- both approximations of the real thing, and both
+better than ignoring the declaration.</p>
+
+<h2 class="center">Centred heading</h2>
+
+<p class="center">This paragraph is centred. The whole line moves, not each
+character -- centring glyphs individually gives a ragged line centred on
+nothing.</p>
+
+<p class="right">And this one is right-aligned.</p>
+
+<h2>Weight and slant</h2>
+
+<p>Plain text, then <b>bold</b>, then <i>italic</i>, then
+<span class="under">underlined</span>, then <em>emphasis</em> and
+<strong>strong</strong> -- which are the same face at this size.</p>
+
+<p class="strong">This whole paragraph is bold and orange, because weight and
+colour both inherit. A rule that applied only to the tag and not to the text
+inside it would be a rule that half works.</p>
+
+<h2>Size</h2>
+
+<p class="big">Large.</p>
+
+<p class="small">Small.</p>
+
+<p>Back to normal, so the size change above is visibly a change.</p>
+
+<h2>Background</h2>
+
+<p><span class="chip">a chip with a background block</span> and
+<span class="chip">another one</span> beside each other.</p>
+
+<p class="chip">A whole paragraph with a background block behind it, painted
+before the text rather than over it -- a background drawn last covers the
+glyphs, which is a block of colour and no text at all.</p>
+
+<h2 class="right">A right-aligned heading</h2>
+
+<h3>Heading three, for reference</h3>
+
+<p>What is <b>not</b> here, so it reads as a boundary rather than a bug: borders,
+margins and padding, any real font selection, line-height, display, float, and
+ids as selectors. A page using one of those gets the tag default.</p>
+
+</body>
+</html>

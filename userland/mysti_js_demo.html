@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head><title>JS Demo</title></head>
+<body>
+<h1>Script test</h1>
+<p>Replaced by the script below.</p>
+<script>
+  var out = "";
+  for (var i = 1; i <= 5; i++) {
+    if (i % 2 == 0) out += "<p>even " + i + "</p>";
+    else out += "<p>odd " + i + "</p>";
+  }
+  function greet(n) { return "hello, " + n; }
+  var nums = [3, 1, 4, 1, 5];
+  var sorted = nums.slice(0);
+  var total = 0;
+  for (var k = 0; k < nums.length; k++) total += nums[k];
+  out += "<p>" + greet("mysti") + "</p>";
+  out += "<p>sum " + total + ", 2**8=" + (2**8) + ", 7/2=" + (7/2) + "</p>";
+  out += "<p>joined " + nums.join(" - ") + "</p>";
+  document.write(out);
+</script>
+</body>
+</html>

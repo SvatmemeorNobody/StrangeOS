@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Keys</title>
+<style>
+  body { background:#0a0e14; color:#e6edf3; font-family:monospace; margin:16px; }
+  h1 { color:#7aa2f7; }
+  .big { font-size:26px; color:#4fc46b; }
+  .card { background:#131b25; border:1px solid #263241; border-radius:9px;
+          padding:10px 14px; margin:8px 0; width:380px;
+          box-shadow: 4px 4px 10px #000000; }
+</style>
+</head>
+<body>
+<h1>Keys</h1>
+<div class="card" id="out">press a key</div>
+
+<script>
+/* The smallest page that can be PLAYED WITH.
+ *
+ * A key arrives, a counter goes up, the page redraws. That is the whole of
+ * the event model, and if this page does not respond then no page can.
+ *
+ * onkey gets the key, onrender draws. The state lives in the script's own
+ * variables, which survive between keystrokes because the context that holds
+ * them is kept alive -- the interpreter does not re-run this script.
+ */
+var count = 0;
+var last = 0;
+var rnd = 0;
+
+document.onkey = function (key) {
+  count++;
+  last = key;
+  /* Math.random() and Date.now() are here because a page that cannot ask
+   * for either is not a page that can be a game. */
+  rnd = Math.floor(Math.random() * 1000);
+};
+
+document.onrender = function () {
+  var out = "keys " + count + "   last " + last + "   random " + rnd;
+  var el = document.getElementById("out");
+  if (el) el.textContent = out;
+  document.write("<p>keys " + count + " last " + last + " random " + rnd + "</p>");
+};
+</script>
+</body>
+</html>

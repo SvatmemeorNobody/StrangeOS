@@ -1,0 +1,12 @@
+<html><head>
+<style>.leak { color: #ff0000; background: #00ff00; }</style>
+</head><body>
+<h1>Before</h1>
+<script>
+var x = "JAVASCRIPT_LEAKED_INTO_THE_PAGE";
+function f(a,b){ return a+b*2; }
+</script>
+<style>.leak2 { color: #0000ff; }</style>
+<p>After</p>
+<div style="display:none">HIDDEN_DIV_VISIBLE</div>
+</body></html>

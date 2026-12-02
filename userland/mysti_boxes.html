@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Boxes</title>
+
+<style>
+/* The first things this browser draws that are not text.
+ *
+ * Every primitive needed for these has been in gfx.h the whole time --
+ * fill_rect, draw_rect, fill_rounded_rect -- and none of them were called, so
+ * there was no way to show a shape at all. Colour, weight and alignment change
+ * how words look; these change the page.
+ *
+ * PIXELS ONLY. `50%` and `em` are refused rather than guessed at: a percentage
+ * of what, in a renderer with no containing-block model, is a question this
+ * subset cannot answer honestly. */
+
+body { color: #d8d2ea; }
+h2   { color: #8e6cff; }
+
+.panel {
+  width:  560px;
+  height: 90px;
+  background-color: #241b3a;
+  border: 2px solid #6b4fa8;
+  border-radius: 10px;
+}
+
+.swatch { width: 120px; height: 64px; background-color: #b47cff; }
+
+.notice {
+  width: 520px;
+  height: 70px;
+  background-color: #1d3328;
+  border: 3px solid #4fa87a;
+}
+
+.tall { width: 300px; height: 140px; background-color: #3a1f2a; border: 2px solid #a84f6b; }
+
+/* A box and its border radius are separate properties, so they compose the way
+   a page expects rather than the way the implementation happened to fall out. */
+.pill {
+  width: 420px;
+  height: 56px;
+  background-color: #2a1f44;
+  border: 2px solid #8e6cff;
+  border-radius: 28px;
+}
+
+.rule { height: 4px; width: 640px; background-color: #4a3a6a; }
+</style>
+</head>
+
+<body>
+
+<h2>Not text</h2>
+
+<p>Everything below this line is a shape. Each one is a plain rectangle or a
+rectangle with rounded corners -- there is no path, no polygon and no image --
+but they are drawn with the same calls the window manager uses, which is the
+point: the browser now has a box.</p>
+
+<hr>
+
+<h2>A filled box</h2>
+
+<div class="panel"></div>
+
+<p>A 560 by 90 rectangle, filled, with a 2px border. It is <b>not</b> text on a
+coloured background -- the shape is reserved as its own rows, so the paragraph
+below starts underneath it rather than on top of it.</p>
+
+<hr>
+
+<h2>A swatch</h2>
+
+<div class="swatch"></div>
+
+<p>A square-ish block of colour, 120 by 64, with no border at all.</p>
+
+<hr>
+
+<h2>A notice box</h2>
+
+<div class="notice"></div>
+
+<p>Thicker border, 3px, and a dark background. The border is drawn as four
+fills rather than an outline call so the width is real pixels and not a
+one-pixel rectangle pretending.</p>
+
+<hr>
+
+<h2>Rounded corners</h2>
+
+<div class="pill"></div>
+
+<p>border-radius: 28px on a 56px-tall box, which is half the height -- the
+widest corner that still looks like a corner. A radius larger than half either
+dimension is clamped, because a corner wider than the box it is rounding is not
+a rounded box.</p>
+
+<hr>
+
+<h2>Tall</h2>
+
+<div class="tall"></div>
+
+<p>300 by 140. This is the case that catches a renderer which treats a box as
+"a coloured line": at this height the shape covers several text rows, and if the
+rows are not reserved the next paragraph draws straight through the middle of
+it.</p>
+
+<hr>
+
+<h2>Rules</h2>
+
+<div class="rule"></div>
+
+<p>And <code>&lt;hr&gt;</code> is now a solid rule in the element's own colour,
+honouring <code>width</code> -- rather than 6px dashes every 8px, which at this
+face reads as a dotted line. A dotted line is what a browser draws for a broken
+image.</p>
+
+<h2>What this is not</h2>
+
+<p>A box model, not a layout engine: no margins, no padding, no inline-block, no
+floats, no percentages, no images, no SVG, and nothing that flows around a
+shape. A page using one of those gets an unstyled block, which is the honest
+outcome -- not a shape somebody did not ask for.</p>
+
+</body>
+</html>

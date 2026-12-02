@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CSS</title>
+
+<style>
+/* Mysti reads this block. It understands tag selectors, .class selectors and
+   *, and the two properties color and background-color. Anything else in here
+   is ignored, and the comment below says what that looks like. */
+
+body  { color: #d8d2ea; }
+h1    { color: #b47cff; }
+h2    { color: #8e6cff; }
+
+.dim    { color: #6b6480; }
+.warn   { color: #e8a33d; }
+.good   { color: #57c98a; }
+.cool   { color: #4fc3e8; }
+.hot    { color: #ef5f6b; }
+
+/* A class beats a tag however late the tag is declared -- try swapping the order
+   of .warn and p below and the warning stays orange. */
+p     { color: #b9b2c8; }
+.warn { color: #e8a33d; }
+
+*     { color: #9c93ad; }
+</style>
+</head>
+
+<body>
+
+<h1>CSS in Mysti</h1>
+
+<p>The block above is a real stylesheet. It is parsed, not rendered: a browser
+with no CSS engine shows you its own stylesheet as body text, which is the
+fastest way to make a page unreadable.</p>
+
+<h2>What is supported</h2>
+
+<ul>
+<li>Selectors: <b>tag</b>, <b>.class</b> and <b>*</b></li>
+<li>Properties: <b>color</b> and <b>background-color</b></li>
+<li>Values: <b>#rgb</b>, <b>#rrggbb</b> and sixteen names</li>
+<li>Colour inherits into an element's text</li>
+<li>Later wins; a class beats a tag; <b>*</b> is weakest</li>
+</ul>
+
+<h2>What is not</h2>
+
+<p class="dim">ids, combinators, media queries, lengths, fonts, layout. A page
+using one of those gets the tag default rather than a wrong answer. That is
+deliberate: a half-implemented cascade produces plausible pages, and a plausible
+wrong page is worse than an obviously unstyled one.</p>
+
+<h2>The cascade</h2>
+
+<p class="good">This paragraph is green because <b>p.good</b> matched.</p>
+
+<p class="warn">This one is orange, and it stays orange even though a bare
+<b>p</b> rule is declared after it. A class selector that a later tag rule can
+overturn is not a class selector.</p>
+
+<p class="cool">A fourth colour, to show the set is not a special case.</p>
+
+<p class="hot">And a fifth.</p>
+
+<p>No class here, so <b>p</b> applies: the muted lilac set above.</p>
+
+<h3>Heading three</h3>
+
+<p class="dim">The dim class applies here too. Inheritance is not limited to
+headings.</p>
+
+<h2>Colour on the element, not only its text</h2>
+
+<p>Colours are read while the page is parsed, so by the time anything is drawn
+the answer is already on the element. The renderer itself knows nothing about
+selectors &mdash; which is the point of doing it this early.</p>
+
+<hr>
+
+<p class="dim">End.</p>
+
+</body>
+</html>

@@ -1,0 +1,341 @@
+✓execute
+›fetch [method=GET, url=https://gitlab.freedesktop.org/api/v4/projects/mesa%2Fmesa/repository/files/src%2Fvirtio%2Fvdrm%2Fvdrm_vpipe.c/raw?ref=main]
+›fetch [method=GET, url=https://gitlab.freedesktop.org/api/v4/projects/mesa%2Fmesa/repository/files/src%2Fvirtio%2Fvdrm%2Fvdrm.h/raw?ref=main]
+›fetch [method=GET, url=https://gitlab.freedesktop.org/api/v4/projects/mesa%2Fmesa/repository/files/src%2Fvirtio%2Fvdrm%2Fvdrm_virtgpu.c/raw?ref=main]
+›fetch [method=GET, url=https://gitlab.freedesktop.org/api/v4/projects/mesa%2Fmesa/repository/files/src%2Fvirtio%2Fvtest%2Fvtest_protocol.h/raw?ref=main]
+Thought: 2.1s
+I have gathered essentially everything needed. VIRTIO_GPU_SCANOUT_NO_REFRESH / SCANOUT_FLIP don't exist in current sources — they were in old vrend_decode.h historically (VIRGL_SCANOUT_NO_REFRESH = 1<<0, VIRGL_SCANOUT_FLIP = 1<<1). Let me verify by checking vrend_decode.c old versions for "SCANOUT".
+
+Earlier search of 0.5.0/0.7.0/0.8.2 vrend_decode.c for "SCANOUT" found nothing. So those flags aren't there. They are in Mesa's vdrm_rust / vgafl: VIRTIO_GPU_SCANOUT_NO_REFRESH and VIRTIO_GPU_SCANOUT_FLIP — actually in vrend_decode.h historically:
+
+#define VIRTIO_GPU_SCANOUT_NO_REFRESH (1 << 0)
+#define VIRTIO_GPU_SCANOUT_FLIP (1 << 1)
+Let me try one quick search of vdrm_vpipe.c for "NO_REFRESH" - already done for main vdrm files? I did search "NO_REFRESH" in vdrm files and got null. Let me check the vrend_decode.h in git history via gitlab commits API on path src/vrend_decode.h with all=true returned []. Hmm.
+
+Let me do a final targeted search in vrend_decode.c old versions for "flip".
+
+Actually, I recall these are in vdrm.h in older Mesa (vdrm_rust / vdrm_vpipe). Let me check mesa 22.3.7 src/virtio/vdrm/vdrm.h for SCANOUT.
+
+Time to be efficient. Let me do one parallel check andthen write the report.
+✓execute
+›fetch [method=GET, url=https://gitlab.freedesktop.org/api/v4/projects/mesa%2Fmesa/repository/files/src%2Fvirtio%2Fvdrm%2Fvdrm.h/raw?ref=mesa-22.3.7]
+›fetch [method=GET, url=https://gitlab.freedesktop.org/api/v4/projects/mesa%2Fmesa/repository/files/src%2Fvirtio%2Fvdrm%2Fvdrm.h/raw?ref=mesa-23.1.9]
+›fetch [method=GET, url=https://gitlab.freedesktop.org/api/v4/projects/mesa%2Fmesa/repository/files/src%2Fvirtio%2Fvdrm%2Fvdrm.h/raw?ref=mesa-24.0.9]
+›fetch [method=GET, url=https://gitlab.freedesktop.org/api/v4/projects/166/repository/files/src%2Fvrend%2Fvrend_decode.c/raw?ref=main]
+I have enough primary-source material. Below is the reference.
+virtio-gpu / virgl wire protocol — technical reference
+All byte offsets computed from the struct definitions in the cited headers (x86-64, packed little-endian). Sources are named per section; where a field is absent from one of them I say so rather than interpolating.
+1. Request header
+struct virtio_gpu_ctrl_hdr — Linux include/uapi/linux/virtio_gpu.h, identical in QEMU include/standard-headers/linux/virtio_gpu.h:
+off	size	field	type
+0	4	type	__le32
+4	4	flags	__le32
+8	8	fence_id	__le64
+16	4	ctx_id	__le32
+20	1	ring_idx	__u8
+21	3	padding[3]	__u8
+ 	24	total	naturally 8-aligned
+Spec divergence, and it matters. OASIS v1.1 §5.7.6.7 defines the last field as le32 padding, i.e. ctx_id at 16 then a le32 pad at 20, total 24. Linux and QEMU replaced that le32 with ring_idx + __u8 padding[3] for VIRTIO_GPU_FLAG_INFO_RING_IDX. Same size, same offsets for everything before byte 20, so a guest that never sets bit 1 of flags cannot tell the difference. Only relevant if you want multiple ring indices per context (Linux's execbuf ring model); for a single-ring2D driver write byte 20 as 0.
+Flags:
+VIRTIO_GPU_FLAG_FENCE         (1 << 0)
+VIRTIO_GPU_FLAG_INFO_RING_IDX (1 << 1)
+VIRTIO_GPU_CMD_* — complete enum with values
+Numbers computed from the declaration order in Linux's enum virtio_gpu_ctrl_type (identical, byte for byte, in QEMU — I diffed both enums and they are string-identical):
+2D range (0x0100 base)
+value	name
+0x0100	GET_DISPLAY_INFO
+0x0101	RESOURCE_CREATE_2D
+0x0102	RESOURCE_UNREF
+0x0103	SET_SCANOUT
+0x0104	RESOURCE_FLUSH
+0x0105	TRANSFER_TO_HOST_2D
+0x0106	RESOURCE_ATTACH_BACKING
+0x0107	RESOURCE_DETACH_BACKING
+0x0108	GET_CAPSET_INFO
+0x0109	GET_CAPSET
+0x010a	GET_EDID
+0x010b	RESOURCE_ASSIGN_UUID
+0x010c	RESOURCE_CREATE_BLOB
+0x010d	SET_SCANOUT_BLOB
+3D range (0x0200 base)
+value	name
+0x0200	CTX_CREATE
+0x0201	CTX_DESTROY
+0x0202	CTX_ATTACH_RESOURCE
+0x0203	CTX_DETACH_RESOURCE
+0x0204	RESOURCE_CREATE_3D
+0x0205	TRANSFER_TO_HOST_3D
+0x0206	TRANSFER_FROM_HOST_3D
+0x0207	SUBMIT_3D
+0x0208	RESOURCE_MAP_BLOB
+0x0209	RESOURCE_UNMAP_BLOB
+Cursor (0x0300 base): UPDATE_CURSOR = 0x0300, MOVE_CURSOR = 0x0301.
+Responses: RESP_OK_NODATA = 0x1100, OK_DISPLAY_INFO = 0x1101, OK_CAPSET_INFO = 0x1102, OK_CAPSET = 0x1103, OK_EDID = 0x1104, OK_RESOURCE_UUID = 0x1105, OK_MAP_INFO = 0x1106.
+Errors: ERR_UNSPEC = 0x1200, ERR_OUT_OF_MEMORY = 0x1201, ERR_INVALID_SCANOUT_ID = 0x1202, ERR_INVALID_RESOURCE_ID = 0x1203, ERR_INVALID_CONTEXT_ID = 0x1204, ERR_INVALID_PARAMETER = 0x1205.
+Corrections to your list: there is no GET_CMDLINE and no SEND_EVENT in the virtio-gpu protocol. SEND_EVENT does not exist anywhere in the Linux header, the QEMU header, or the spec; the closest things are GET_CAPSET_INFO/GET_CAPSET and the config-space events_read/events_clear pair. CREATE_IMAGE_PIPE and SUBMIT_3D_BLOB are likewise absent — the blob set is RESOURCE_CREATE_BLOB (0x010b), SET_SCANOUT_BLOB (0x010d), RESOURCE_MAP_BLOB (0x0208), RESOURCE_UNMAP_BLOB (0x0209), and SET_SCANOUT_BLOB is a blob scanout, not an image pipe. Blob support is gated on VIRTIO_GPU_F_RESOURCE_BLOB (feature bit 3).
+2D vs 3D classification is not a property of the opcode — it is purely the numeric range. Everything ≥ 0x0200 carries ctx_id. The range split is a convention that lets a host dispatch in one comparison; QEMU's virtio_gpu_simple_process_cmd switches on the 2D ones and hands the rest to the virgl path.
+2. Response header
+There is no separate response header struct. Responses reuse virtio_gpu_ctrl_hdr with type set to a VIRTIO_GPU_RESP_* value. Spec §5.7.6.7: "All requests and responses on the virt queues have the fixed header struct virtio_gpu_ctrl_hdr."
+QEMU's writer, virtio_gpu_ctrl_response() in hw/display/virtio-gpu.c:
+if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE) {
+    resp->flags |= VIRTIO_GPU_FLAG_FENCE;
+    resp->fence_id = cmd->cmd_hdr.fence_id;
+    resp->ctx_id = cmd->cmd_hdr.ctx_id;
+}
+Note ctx_id is echoed too, which the spec does not require — QEMU does it, so a host that matches on (ctx_id, ring_idx) will work.
+Payload structs (all begin with the 24-byte hdr at offset 0):
+virtio_gpu_resp_display_info = 24 + 16×24 = 408. pmodes[i] is {rect r; le32 enabled; le32 flags} = 24 bytes.
+virtio_gpu_resp_capset_info: capset_id @24, capset_max_version @28, capset_max_size @32, padding @36 → 40.
+virtio_gpu_resp_capset: u8 capset_data[] @24 — variable; Linux allocates sizeof(hdr) + capset_max_size.
+virtio_gpu_resp_edid: size @24, padding @28, u8 edid[1024] @32 → 1056.
+virtio_gpu_resp_resource_uuid: u8 uuid[16] @24 → 40.
+virtio_gpu_resp_map_info: map_info @24, padding @28 → 32.
+3. The 2D resource model
+All layouts below verified against both the Linux header and the struct-fill code in drivers/gpu/drm/virtio/virtgpu_vq.c.
+virtio_gpu_resource_create_2d — 40 bytes
+off	field
+0	hdr (24)
+24	resource_id
+28	format
+32	width
+36	height
+resource_id is guest-generated (spec §5.7.6.8: "The resource ids are generated by the guest"). Linux allocates from an IDA but with a deliberate off-by-one and a virgl workaround: virtio_gpu_resource_id_get() returns handle + 1, and under the default virglhack=1 it uses a monotonic atomic_inc_return rather than reusing IDs, because virglrenderer ≤ 0.7.0 could not cope with ID reuse. Resource ID 0 is invalid — QEMU rejects it ("resource id 0 is not allowed"), and it doubles as the "disable scanout" sentinel.
+virtio_gpu_resource_unref — 32 bytes
+hdr(24), resource_id @24, padding @28.
+virtio_gpu_transfer_to_host_2d — 56 bytes
+off	field
+0	hdr (24)
+24	r.x
+28	r.y
+32	r.width
+36	r.height
+40	offset (le64)
+48	resource_id
+52	padding
+r is a virtio_gpu_rect (x,y,width,height — all le32, 16 bytes). The offset semantics are the single most misread field in this protocol. It is a byte offset into the host-side resource, and the copy is dst = resource_base + offset, src = guest backing + (y*stride + x*bpp). Linux computes exactly this: off = x * fb->format->cpp[0] + y * fb->pitches[0] in virtio_gpu_update_dumb_bo(), then passes it as offset with r.x/r.y also set. The box in r is the region; offset is where that region's top-left lands in the resource.
+virtio_gpu_resource_flush — 48 bytes
+hdr(24), r @24 (16 bytes), resource_id @40, padding @44.
+virtio_gpu_set_scanout — 48 bytes
+hdr(24), r @24, scanout_id @40, resource_id @44.
+virtio_gpu_resource_attach_backing — 32 bytes + variable tail
+off	field
+0	hdr (24)
+24	resource_id
+28	nr_entries
+followed immediately by nr_entries × 16-byte virtio_gpu_mem_entry. Spec §5.7.6.8 states this explicitly: "Request data is struct virtio_gpu_resource_attach_backing, followed by struct virtio_gpu_mem_entry entries."
+virtio_gpu_resource_detach_backing — 32 bytes
+hdr(24), resource_id @24, padding @28.
+virtio_gpu_transfer_host_3d — 72 bytes
+off	field
+0	hdr (24)
+24	box.x,y,z @24,28,32
+36	box.w,h,d @36,40,44
+48	offset (le64)
+56	resource_id
+60	level
+64	stride
+68	layer_stride
+box is virtio_gpu_box = 6 × le32 = 24 bytes, all six inline (not nested). Same struct for TRANSFER_TO_HOST_3D and TRANSFER_FROM_HOST_3D.
+virtio_gpu_mem_entry — 16 bytes (this is "virtio_gpu_mem_desc")
+off	size	field
+0	8	addr (le64)
+8	4	length (le32)
+12	4	padding (must be 0)
+addr is a guest-physical address (or, on a virtio device with the DMA quirk, a device/DMA address — see below). It is not a pointer into guest RAM as the CPU sees it, and it is not a virtqueue descriptor address.
+How a guest builds an attachment for its own RAM: take your framebuffer's physical base, split it into 4 KB pages, and emit one entry per page with length = bytes actually present in that page. Linux does exactly this in virtio_gpu_object_shmem_init() (virtgpu_object.c):
+pages = drm_gem_shmem_get_pages_sgt(&bo->base);
+*nents = pages->nents;   /* or orig_nents in the legacy case */
+for_each_sgtable_sg(pages, sg, si) {
+    (*ents)[si].addr    = cpu_to_le64(sg_phys(sg));
+    (*ents)[si].length  = cpu_to_le32(sg->length);
+    (*ents)[si].padding = 0;
+}
+The use_dma_api branch instead uses for_each_sgtable_dma_sg + sg_dma_address(). virtio_gpu_use_dma_api() returns true unless virtio_has_dma_quirk() and not under Xen — i.e. on QEMU/KVM you use sg_phys(), which is the guest-physical address of the page. This is the wrong-vs-right-addr decision that most hand-written drivers get wrong, and it is a per-page decision, not a per-resource one.
+On the "virtio resource / VRR" structures
+There is no such thing as VIRTIO_GPU_HANDLE_ANY, ring_fence, virtio_gpu_object_array, virtio_object, or a virtio_resource struct in the virtio-gpu protocol or in current virglrenderer. I searched the full recursive trees of virgl/virglrenderer (main, 0.8.2, 0.9.x, 0.10.4, 1.3.0, branch-0.9.1) and mesa/mesa (main back to 17.x tags), plus Debian sources for virglrenderer 0.5.0/0.7.0/0.8.2, and these names appear in zero files. struct virtio_gpu_object_array exists in Linux (virtgpu_drv.h) but it is kernel-internal: a list_head of GEM objects for DRM reservation tracking, with no wire representation. VIRTIO_GPU_HANDLE_ANY was a virglrenderer vtest-only idiom in pre-0.10 versions.
+What actually exists, and what a guest builds in its own RAM, is much smaller:
+1. The command buffer (the request struct) — in guest RAM, pointed at by a virtqueue descriptor.
+2. For ATTACH_BACKING, the nr_entries × virtio_gpu_mem_entry array — also in guest RAM, chained as a second virtqueue descriptor, not appended to the command.
+3. For SUBMIT_3D, the virgl command stream — a third descriptor after the 32-byte virtio_gpu_cmd_submit.
+That chaining is the whole trick and it is easy to get wrong. Linux's virtio_gpu_queue_fenced_ctrl_buffer() builds up to three device-readable scatterlist entries in this order: cmd, data_buf, then resp as the single device-writable entry. vbuf->data_buf/data_size carry the mem-entry array or the virgl stream; vbuf->resp_buf/resp_size carry the response. The response must be the last descriptor in the chain — the spec's message-framing rule (§2.6.4.2) requires device-writable descriptors after device-readable ones, and Linux relies on it in virtio_gpu_dequeue_ctrl_func() where the response is read straight out of entry->resp_buf.
+4. The host-allocation protocol, step by step
+This is the flow, in order, from virtio_gpu_object_create() (virtgpu_object.c) plus QEMU's virtio_gpu_resource_attach_backing():
+1. Pick a guest-physical resource_id. Never 0. Linux starts at 1.
+2. Allocate guest pages for the pixel buffer (Linux: drm_gem_shmem_create, size rounded up to PAGE_SIZE).
+3. RESOURCE_CREATE_2D (0x0101) with resource_id, format, width, height. The host allocates its own texture and — for the QEMU 2D path — a pixman image of height * stride bytes with stride = ((width*bpp + 31) >> 5) * 4 (calc_image_hostmem). QEMU's stride is 4-byte aligned and may exceed width*4; the guest must read it back rather than assume it. In practice for 32bpp widths that are multiples of 4 it is tight, which is why this only bites on odd widths.
+4. RESOURCE_ATTACH_BACKING (0x0106): header + nr_entries × virtio_gpu_mem_entry, header and array in separate descriptors. QEMU maps each addr/length pair into its iovec (virtio_gpu_create_mapping_iov) and rejects the command with RESP_ERR_INVALID_PARAMETER if the total mapped size is less than blob_size, or RESP_ERR_UNSPEC if the resource already has res->iov set (i.e. attach twice).
+5. TRANSFER_TO_HOST_2D (0x0105) per dirty region.
+6. SET_SCANOUT (0x0103), then RESOURCE_FLUSH (0x0104) per damage rect.
+7. RESOURCE_UNREF (0x0102) to destroy.
+For 3D the host allocation is different: RESOURCE_CREATE_3D (0x0204) plus ATTACH_BACKING, and QEMU's virgl path converts the entries with virgl_renderer_resource_attach_iov() (virtio_gpu-virgl.c).
+The blobs path (RESOURCE_CREATE_BLOB, feature 3) is the only way to get a genuine host-side allocation with no guest backing at all: blob_mem = VIRTIO_GPU_BLOB_MEM_HOST3D (2), blob_flags, blob_id, size, nr_entries = 0 means the host allocates entirely on its own. VIRTIO_GPU_BLOB_MEM_GUEST (1) requires entries. QEMU refuses blob_mem != GUEST unless blob_flags == VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE. This is the modern path (Mesa's vdrm uses it exclusively — virtgpu_bo_create() sends blob_mem = VIRTGPU_BLOB_MEM_HOST3D), and it is the one you want if you want a GPU-resident buffer, but it requires the feature bit and the v1.2 config field blob_alignment (VIRTIO_GPU_F_BLOB_ALIGNMENT, feature bit 5) to be honoured.
+Role of VIRTIO_GPU_FLAG_FENCE: it does not change what a command does, it changes when the device returns it. Spec §5.7.6.5: "The device MAY process controlq commands asynchronously and return them to the driver before the processing is complete. If the driver needs to know when the processing is finished it can set the VIRTIO_GPU_FLAG_FENCE flag in the request. The device MUST finish the processing before returning the command then." §5.7.6.7 adds the three MUSTs: set the flag in the response, copy fence_id verbatim, and only respond after processing completes.
+The spec's note here is a real trap: "current qemu implementation does asynchronous processing only in 3d mode." So for 2D, a plain RESOURCE_FLUSH returning RESP_OK_NODATA already means "done" — the flag is redundant but harmless. For SUBMIT_3D it is mandatory, and QEMU's implementation is explicit: virtio_gpu_fence_ctrl() queues the command on g->fenceq and only responds from virgl_write_fence(), a callback fired by the renderer when the GL fence signals. That is also why the spec requires fencing before UPDATE_CURSOR (§5.7.6.6).
+5. Scanout
+Boot-time sequence, minimal:
+1. GET_DISPLAY_INFO (0x0100) → read num_scanouts from pmodes[].enabled and each rect's width/height. Spec §5.7.5 makes this a SHOULD and permits a 1024×768-at-scanout-0 fallback if no info is available.
+2. RESOURCE_CREATE_2D with the resolved dimensions.
+3. RESOURCE_ATTACH_BACKING with your framebuffer pages.
+4. TRANSFER_TO_HOST_2D to seed the first frame.
+5. SET_SCANOUT with scanout_id, resource_id, r = {0, 0, width, height}.
+6. RESOURCE_FLUSH per damaged rect thereafter.
+Linux does exactly this ordering in virtgpu_plane.c's atomic commit: set_scanout first (when fb/src dims change), then virtio_gpu_resource_flush() on the merged damage rect. Page-flip needs no extra command — swap the resource_id in a new SET_SCANOUT (§5.7.6.3).
+SCANOUT_* flags do not exist. There is no VIRTIO_GPU_SCANOUT_NO_REFRESH and no VIRTIO_GPU_SCANOUT_FLIP in the virtio-gpu protocol, in Linux, in QEMU, or in the spec. I searched every SCANOUT token in the virglrenderer and Mesa trees; the only hits are VIRGL_CAP_V2_SCANOUT_USES_GBM and VIRGL_BIND_SCANOUT. If you saw those names, they are from vtest or from a different (virglrenderer-internal) API, not from the wire. virtio_gpu_display_one.flags exists in the RESP_OK_DISPLAY_INFO payload and is currently unused by both Linux and QEMU; Linux stores the whole display_one struct and reads only enabled.
+Format: VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM (= 2) is what the kernel uses for scanout, but it is not the only thing that works. virtio_gpu_formats[] in virtgpu_plane.c is a single entry, DRM_FORMAT_HOST_XRGB8888, mapped by virtio_gpu_translate_format():
+DRM fourcc	virtio format
+XRGB8888	B8G8R8X8_UNORM (2)
+ARGB8888	B8G8R8A8_UNORM (1)
+BGRX8888	X8R8G8B8_UNORM (4)
+BGRA8888	A8R8G8B8_UNORM (3)
+Only XRGB8888 is exposed as a primary-plane format; ARGB8888 is cursor-only. Note the byte order is B,G,R,X in memory, not X,R,G,B. QEMU maps these through virtio_gpu_format_to_pixman(). Also relevant given your framebuffer is at 0xc0000000: Linux sets quirk_addfb_prefer_host_byte_order = true, i.e. the host's native layout — which on x86 is little-endian BGRA, i.e. the same bytes.
+One constraint worth stating: the spec requires the scanout rect be "completely covered by the underlying resource" and QEMU enforces it (virtio_gpu_check_scanout_bounds). SET_SCANOUT with resource_id = 0 disables the scanout.
+6. Fences
+Linux's model, from virtgpu_fence.c, is a monotonically increasing fence_id allocated per-driver (++drv->current_fence_id) and matched on response:
+void virtio_gpu_fence_emit(vgdev, cmd_hdr, fence) {
+    fence->fence_id = fence->f.seqno = ++drv->current_fence_id;
+    cmd_hdr->flags   |= cpu_to_le32(VIRTIO_GPU_FLAG_FENCE);
+    cmd_hdr->fence_id = cpu_to_le64(fence->fence_id);
+    if (fence->emit_fence_info) {
+        cmd_hdr->flags   |= cpu_to_le32(VIRTIO_GPU_FLAG_INFO_RING_IDX);
+        cmd_hdr->ring_idx = (u8)fence->ring_idx;
+    }
+}
+On completion (virtio_gpu_dequeue_ctrl_func):
+if (resp->flags & cpu_to_le32(VIRTIO_GPU_FLAG_FENCE)) {
+    fence_id = le64_to_cpu(resp->fence_id);
+    virtio_gpu_fence_event_process(vgdev, fence_id);
+}
+virtio_gpu_fence_event_process() signals the matching fence and every earlier one in the same DMA-fence context (dma_fence_is_later), i.e. fences are ordered, not independent. That ordering is what makes "fence the flush" sufficient.
+For a from-scratch guest, the mechanism is much simpler than Linux's dma_fence machinery: allocate fence_id = ++counter, set bit 0 in flags, put the id at offset 8, submit, and when the used ring returns a response whose flags has bit 0 set and whose fence_id matches (or is ≥ yours, within the same context), the command is complete. Two things to watch:
+- The host may respond out of order — QEMU's virgl_write_fence() says so in a comment and scans the whole fenceq, not just the head, precisely because "the guest can end up emitting fences out of order."
+- For a 2D-only driver, every response you get back is already a completion, because the 2D path is synchronous. Fencing earns nothing until you submit 3D.
+7. 3D / virgl
+Encoding
+virgl/virglrenderer src/virgl_protocol.h, plus Mesa's identical copy at src/virtio/virtio-gpu/virgl_hw.h.
+Every command is a 32-bit header dword:
+#define VIRGL_CMD0(cmd, obj, len) ((cmd) | ((obj) << 8) | ((len) << 16))
+- bits 0–7: command id
+- bits 8–15: object type (only meaningful for CREATE_OBJECT/BIND_OBJECT/DESTROY_OBJECT)
+- bits 16–31: length in dwords following the header, 16 bits, max 16383
+The stream is a flat array of uint32_t in guest byte order (the guest is little-endian; QEMU does no conversion of the command stream — iov_to_buf() straight into a g_malloc buffer, then virgl_renderer_submit_cmd(buf, ctx_id, cs.size / 4)).
+VIRGL_TYPE_RENDERING_CONTROL = 0 and VIRGL_TYPE_V3D = 1 — these are the legacy context types from virgl_renderer_create_context_with_type(), which no longer exists in current virglrenderer (virgl_renderer_context_create(handle, nlen, name) is the only entry point, and virgl_renderer_context_create_with_flags() replaced the typed variant). They survive only as virgl_renderer_capset values and, in the VIRTIO_GPU_CMD_CTX_CREATE flow, as what QEMU does with context_init. The relevant mask is in Linux's header:
+#define VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK 0x000000ff
+struct virtio_gpu_ctx_create is 96 bytes: hdr(24), nlen @24, context_init @28, char debug_name[64] @32. Linux sets context_init from VIRTGPU_CONTEXT_PARAM_CAPSET_ID via the DRM_IOCTL_VIRTGPU_CONTEXT_INIT ioctl; QEMU passes it to virgl_renderer_context_create_with_flags() when non-zero, else plain virgl_renderer_context_create(). For capset 1 (VIRGL) or 2 (VIRGL2), context_init = capset_id with capset_id <= 0xff. You can pass context_init = 0 and get a default VIRGL context.
+virtio_gpu_cmd_submit is32 bytes: hdr(24), size @24 (bytes of command stream following, in the next descriptor), padding @28. QEMU caps it at VIRTIO_GPU_MAX_CMD_SUBMIT_SIZE = 4 * MiB and rejects larger with RESP_ERR_INVALID_PARAMETER.
+VIRGL_CCMD_* — full enumeration with values
+Computed from enum virgl_context_cmd in src/virgl_protocol.h. I parsed the enum rather than trusting a table:
+0  NOP                            33 SET_MIN_SAMPLES
+1  CREATE_OBJECT                  34 SET_SHADER_BUFFERS
+2  BIND_OBJECT                    35 SET_SHADER_IMAGES
+3  DESTROY_OBJECT                 36 MEMORY_BARRIER
+4  SET_VIEWPORT_STATE             37 LAUNCH_GRID
+5  SET_FRAMEBUFFER_STATE          38 SET_FRAMEBUFFER_STATE_NO_ATTACH
+6  SET_VERTEX_BUFFERS             39 TEXTURE_BARRIER
+7  CLEAR                          40 SET_ATOMIC_BUFFERS
+8  DRAW_VBO 41 SET_DEBUG_FLAGS
+9  RESOURCE_INLINE_WRITE          42 GET_QUERY_RESULT_QBO
+10 SET_SAMPLER_VIEWS              43 TRANSFER3D
+11 SET_INDEX_BUFFER               44 END_TRANSFERS
+12 SET_CONSTANT_BUFFER            45 COPY_TRANSFER3D
+13 SET_STENCIL_REF 46 SET_TWEAKS
+14 SET_BLEND_COLOR                47 CLEAR_TEXTURE
+15 SET_SCISSOR_STATE              48 PIPE_RESOURCE_CREATE
+16 BLIT 49 PIPE_RESOURCE_SET_TYPE
+17 RESOURCE_COPY_REGION           50 GET_MEMORY_INFO
+18 BIND_SAMPLER_STATES            51 SEND_STRING_MARKER
+19 BEGIN_QUERY                    52 LINK_SHADER
+20 END_QUERY                      53 CREATE_VIDEO_CODEC
+21 GET_QUERY_RESULT               54 DESTROY_VIDEO_CODEC
+22 SET_POLYGON_STIPPLE            55 CREATE_VIDEO_BUFFER
+23 SET_CLIP_STATE                 56 DESTROY_VIDEO_BUFFER
+24 SET_SAMPLE_MASK                57 BEGIN_FRAME
+25 SET_STREAMOUT_TARGETS          58 DECODE_MACROBLOCK
+26 SET_RENDER_CONDITION           59 DECODE_BITSTREAM
+27 SET_UNIFORM_BUFFER             60 ENCODE_BITSTREAM
+28 SET_SUB_CTX                    61 END_FRAME
+29 CREATE_SUB_CTX                 62 CLEAR_SURFACE
+30 DESTROY_SUB_CTX                63 GET_PIPE_RESOURCE_LAYOUT
+31 BIND_SHADER                    64 QUERY_GBM_FORMAT_MODIFIER
+32 SET_TESS_STATE                 VIRGL_MAX_COMMANDS = 65
+Corrections to your list, all of which are naming problems rather than missing functionality:
+- CREATE_BUFFER does not exist. Buffers are resources, created out-of-band via VIRTIO_GPU_CMD_RESOURCE_CREATE_3D + ATTACH_BACKING (or RESOURCE_CREATE_BLOB), and referenced from the command stream by bare handle dwords. VIRGL_CCMD_PIPE_RESOURCE_CREATE (48) is the command-stream alternative that lets you create an untyped host blob mid-stream.
+- CREATE_SHADER and CREATE_RENDER_TARGET do not exist as commands. Both are VIRGL_CCMD_CREATE_OBJECT (1) with a different object type in bits 8–15: VIRGL_OBJECT_SHADER = 4, VIRGL_OBJECT_SURFACE = 7, VIRGL_OBJECT_MSAA_SURFACE = 10. The full object type enum:
+0 NULL   1 BLEND   2 RASTERIZER   3 DSA       4 SHADER
+5 VERTEX_ELEMENTS  6 SAMPLER_VIEW  7 SURFACE   8 SAMPLER_STATE
+9 QUERY  10 STREAMOUT_TARGET       11 MSAA_SURFACE
+- SET_BLEND is CREATE_OBJECT+BLEND followed by BIND_OBJECT+BLEND. Same for depth/stencil (DSA, type 3) and rasterizer (type 2). The two-object dance is the whole model: create a state object into a guest-chosen handle, then bind that handle.
+- SET_DEPTH_TEST is CREATE_OBJECT+DSA + BIND_OBJECT+DSA.
+- DRAW_ELEMENTS and DRAW_ARRAYS are one command, DRAW_VBO (8), with an INDEXED flag dword at index 4. VIRGL_DRAW_VBO_INDEXED is dword 4 of the payload; non-zero selects indexed.
+- BEGIN_QUERY (19) / RESET_QUERY / END_QUERY (20): BEGIN_QUERY is 1 dword (handle). There is no RESET_QUERY. There is a CREATE_OBJECT+QUERY (type 9, VIRGL_OBJ_QUERY_SIZE 4: handle, type|index<<16, offset, res_handle) — if you want a fresh accumulator, create a new query object. END_QUERY is 1 dword (handle).
+Key payload layouts (dword indices relative to the payload start)
+All from virgl_protocol.h, cross-checked against the decoders in src/vrend/vrend_decode.c and the encoders in Mesa src/gallium/drivers/virgl/virgl_encode.c — the two are inverses of each other, which is the strongest available check.
+VIRGL_DRAW_VBO — VIRGL_DRAW_VBO_SIZE 12 (14 with tess, 20 with indirect):
+0  start            6  start_instance      12 count_from_so (only if 14/20)
+1  count            7  primitive_restart   13 vertices_per_patch (if >=14)
+2  mode (PIPE_PRIM) 8  restart_index       14 drawid (if >=14)
+3  indexed          9  min_index           15 indirect_handle (if ==20)
+4  instance_count 10  max_index           16 indirect_offset
+5  index_bias      11  (pad, SO count)     17 indirect_stride
+                                                   18 indirect_draw_count
+                                                   19 indirect_draw_count_offset
+Note the packing: max_index is at dword 10 and count_from_so at 12, with dword 11 only meaningful in the 14/20 forms. The length field is what disambiguates, and the decoder rejects anything that is not exactly 12, 14, or 20.
+VIRGL_OBJ_BLEND — VIRGL_OBJ_BLEND_SIZE = VIRGL_MAX_COLOR_BUFS + 3 = 11:
+0 handle   1 S0 (indep_blend_enable|logicop_enable|dither|alpha_to_coverage|alpha_to_one)
+           2 S1 (logicop_func, 4 bits)
+           3..10 one dword per colour buffer (8 max), packed:
+ bits 0   rt_blend_enable1-7 rt_rgb_func      14-20 rt_alpha_src_factor
+             8-12   rt_rgb_src_factor 21-26 rt_alpha_dst_factor
+             13 rt_rgb_dst_factor 27-30 rt_colormask
+Mesa's virgl_encode_blend_state() carries advanced_blend_func in the alpha src factor slot "so we don't have to change the protocol."
+VIRGL_OBJ_DSA — VIRGL_OBJ_DSA_SIZE 5: handle, S0 (depth enable/writemask/func, alpha enabled/func), 2× stencil (each: enabled, func, fail/zpass/zfail op, valuemask 8b, writemask 8b), alpha_ref as float bits.
+VIRGL_OBJ_RS (rasterizer) — VIRGL_OBJ_RS_SIZE 9: handle, S0 (32 packed bits: flatshade, depth_clip, clip_halfz, rasterizer_discard, half_pixel_center, scissor, front_ccw, …), point_size, sprite_coord_enable, S3 (line stipple pattern/factor, clip plane enables), line_width, offset_units, offset_scale, offset_clamp.
+VIRGL_OBJ_SHADER — variable. VIRGL_OBJ_SHADER_HDR_SIZE(nso) = 5 + (nso ? 2*nso + 4 : 0):
+0 handle
+1 type (PIPE_SHADER_*)
+2 offset | OFFSET_CONT(1<<31)
+3 num_tokens
+4 so_num_outputs
+5.. if nso: 4 strides, then 2 dwords per output
+      else (compute): local mem size
+then  the shader text, NUL-terminated
+OFFSET_VAL(x) = x & 0x7fffffff; bit 31 means "continuation — this is the byte offset of this chunk, not the total length". Long shaders are split across multiple CREATE_OBJECT+SHADER packets, which is why Mesa loops on VIRGL_ENCODE_MAX_DWORDS.
+VIRGL_SET_VIEWPORT_STATE — VIRGL_SET_VIEWPORT_STATE_SIZE(n) = 6n + 1: dword 0 is start_slot, then 6 floats per viewport: scale xyz, translate xyz. Decoder: (length-1) % 6 == 0.
+VIRGL_SET_FRAMEBUFFER_STATE — VIRGL_SET_FRAMEBUFFER_STATE_SIZE(n) = n + 2: nr_cbufs, zsbuf_handle, then nr_cbufs colour surface handles. Followed optionally by SET_FRAMEBUFFER_STATE_NO_ATTACH (38, 2 dwords: width|height<<16, layers|samples<<16) when VIRGL_CAP_FB_NO_ATTACH is set.
+VIRGL_SET_SHADER_BUFFERS — VIRGL_SET_SHADER_BUFFER_SIZE(n) = 3n + 2: shader_type, start_slot, then per buffer {offset, length, res_handle}.
+VIRGL_CMD_BLIT — VIRGL_CMD_BLIT_SIZE 21: S0 packed (mask 0-7, filter 8-9, scissor_enable 10, render_condition_enable 11, alpha_blend 12), scissor minx|miny<<16, scissor maxx|maxy<<16, then dst {res, level, format, x,y,z,w,h,d} = 9 dwords, then src same = 9. Total 3+9+9 = 21. ✓
+VIRGL_OBJ_QUERY — size 4: handle, type | index<<16, offset, res_handle. BEGIN_QUERY/END_QUERY are 1 dword each; GET_QUERY_RESULT is 2 (handle, wait).
+VIRGL_PIPE_RES_CREATE_SIZE 11: target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, blob_id.
+VIRGL_OBJ_SURFACE_SIZE 5: handle, res_handle, format, then either {level, first_layer|last_layer<<16} for textures or {first_element, last_element} for buffers. VIRGL_OBJ_MSAA_SURFACE_SIZE 6 adds sample_count.
+How a virgl stream is submitted, and what it requires
+The stream goes in VIRTIO_GPU_CMD_SUBMIT_3D (0x0207): a 32-byte virtio_gpu_cmd_submit in descriptor 1, the stream in descriptor 2 (size = its byte length), and a 24-byte response header as descriptor 3. Mesa's virtgpu_execbuf_locked() does the equivalent through DRM_IOCTL_VIRTGPU_EXECBUFFER.
+On VIRGL_FEATURE_SSBO / VIRGL_FEATURE_INDIRECT_RENDERING: these are not virgl names. The real gates are VIRGL_CAP_* bits in caps.v2.capability_bits, read once at context creation via VIRTIO_GPU_CMD_GET_CAPSET_INFO (0x0108) then GET_CAPSET (0x0109) for capset 1 (VIRGL) or 2 (VIRGL2). The ones you care about:
+- VIRGL_CAP_SHADER_BUFFER — not a cap. SSBOs are always encodable; whether the host honours them depends on capability_bits & VIRGL_CAP_ARB_BUFFER_STORAGE (1<<31) and max_combined_shader_buffers.
+- VIRGL_CAP_INDIRECT_PARAMS (1<<22) / VIRGL_CAP_BIND_COMMAND_ARGS (1<<20) / VIRGL_CAP_MULTI_DRAW_INDIRECT (1<<21) — these gate indirect draw and multi-draw.
+- VIRGL_CAP_TRANSFER (1<<17) gates encoded transfers (TRANSFER3D,43).
+- VIRGL_CAP_HOST_IS_GLES (1<<19) — the host is a GLES implementation; historically a source of bugs. Its legacy alias VIRGL_CAP_FAKE_FP64 still exists.
+A transfer/flush afterwards is required for the 2D path, and for 3D only when you render into a resource the2D scanout reads. The scanout reads whatever the last RESOURCE_FLUSH left there. The 2D path per spec §5.7.6.2 is: render to guest memory → TRANSFER_TO_HOST_2D → RESOURCE_FLUSH. A virgl render targeting a scanout resource instead goes SET_SCANOUT → virgl draws → RESOURCE_FLUSH (QEMU's virgl_cmd_resource_flush() → qemu_console_gl_update()). No TRANSFER_TO_HOST_2D needed, because virgl wrote the host texture directly — that is the entire point of 3D.
+For a from-scratch driver, the practical order is: create resources (2D for the eventual scanout), create context, submit one CLEAR to prove the pipeline works, then increment. Everything above SET_FRAMEBUFFER_STATE requires resources to already exist.
+8. Shaders
+QEMU's virgl takes TGSI text, not GLSL and not SPIR-V. This is unambiguous in the decoder (vrend_decode_create_shader → vrend_shader_assign_tgsi in vrend_renderer.c):
+if (current_length < 4 || !memchr(shader_buf + current_length - 4, '\0', 4))
+    return EINVAL;                    /* host REQUIRES NUL termination */
+if (!tgsi_text_translate(shader_buf, tokens, num_tokens + 10))
+    return EINVAL;
+So the payload is the textual TGSI dump, exactly as produced by tgsi_dump_str(), with num_tokens given separately so the host can size its token array. num_tokens must be at least the true token count; Mesa deliberately over-reports by one per BARRIER to work around virglrenderer commit bd9c5058dcc9d561b20ab747aed58c53499da mis-counting.
+There are no VIRGL_SHADER_TYPE_* constants. The shader type is PIPE_SHADER_* straight out of Gallium, and the host range-checks it:
+type = get_buf_entry(buf, VIRGL_OBJ_SHADER_TYPE);
+if (type >= PIPE_SHADER_TYPES) return EINVAL;
+PIPE_SHADER_VERTEX=0  FRAGMENT=1  GEOMETRY=2
+TESS_CTRL=3           TESS_EVAL=4 COMPUTE=5  PIPE_SHADER_TYPES=6
+GLSL exists only as an output artefact: virglrenderer translates the incoming TGSI to GLSL itself (caps.v1.glsl_level reports what the host GL context supports — 130/140/150/…, or 120/130/310 for GLES). Mesa's virgl_tgsi.c is the guest-side GLSL→TGSI compiler. If you want to avoid writing a GLSL front end, you need a TGSI assembler in the guest — which is the single largest piece of work on the 3D path and is worth knowing before you commit to it.
+One practical note on shaders: num_so_outputs > 0 adds 4 stride dwords plus 2 per output to the header and shifts the shader text start to dword 6, computed in the decoder as shader_offset = 6 + (num_so_outputs ? 4 + 2*num_so_outputs : 0). For compute shaders, so_num_outputs is repurposed as the requested local-memory size. Getting this wrong desynchronises the text offset and the host reads your shader body as a stream-out descriptor.
+Disagreements between Mesa, QEMU and the kernel driver
+1. ring_idx vs padding. Spec v1.1 says le32 padding at offset 20; Linux and QEMU both say u8 ring_idx + 3 pad. Same size. Linux asserts DEBUG_NAME_MAX_LEN 65 against debug_name[64] with a comment that one extra byte is for the NUL.
+2. virtio_gpu_config has five fields, the spec has four. Linux/QEMU: events_read, events_clear, num_scanouts, num_capsets, blob_alignment. Spec v1.1: events_read, events_clear, num_scanouts, reserved. num_capsets (bit 2) and blob_alignment (bit 3) were added later; a driver must not read past num_scanouts unless the corresponding feature bit is offered.
+3. resource_id == 0 is invalid for create. Neither the spec nor QEMU says so explicitly, but QEMU enforces it on both RESOURCE_CREATE_2D and RESOURCE_CREATE_BLOB, and the kernel's +1 offset exists to avoid it.
+4. mem_entry.addr is GPA or DMA address, and which one is a per-device runtime property. virtio_gpu_use_dma_api() picks sg_dma_address() vs sg_phys(). On QEMU/KVM it is GPA. A guest that hard-codes either is wrong on some virtio transport.
+5. VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP (1<<0) exists only on virtio_gpu_resource_create_3d.flags, not on the 2D create. QEMU's virgl 2D path hard-codes it in virgl_cmd_create_resource_2d().
+6. Blob memory type check differs. QEMU's 2D path accepts BLOB_MEM_GUEST or (HOST3D with USE_SHAREABLE); the virgl path accepts HOST3D and rejects others. Linux only sends HOST3D_GUEST/GUEST. Don't infer the rule from one device.
+7. Resource ID reuse. Linux's virglhack module param exists solely because virglrenderer ≤ 0.7.0 could not handle reused IDs. A guest that recycles IDs aggressively will hit that.
+8. Fence ordering. The spec says the device must return the fenced command after processing; QEMU's virgl path additionally relies on fences arriving out of order and scans the full queue. Linux relies on ordered completion within a DMA-fence context. A guest that assumes in-order fence signalling is relying on an implementation detail.
+Sources: OASIS VIRTIO-v1.1 §5.7.6.x (docs.oasis-open.org/virtio/virtio/v1.1/csprd01/virtio-v1.1-csprd01.html); include/uapi/linux/virtio_gpu.h and drivers/gpu/drm/virtio/{virtgpu_vq,virtgpu_fence,virtgpu_object,virtgpu_plane,virtgpu_drv.h}.c (torvalds/linux master); include/standard-headers/linux/virtio_gpu.h, hw/display/virtio-gpu{,-virgl}.c, include/hw/virtio/virtio-gpu.h (QEMU master); src/virgl_protocol.h, src/virgl_hw.h, src/vrend/vrend_decode.c, src/vrend/vrend_renderer.c (virgl/virglrenderer main); src/gallium/drivers/virgl/virgl_encode.c, src/virtio/vdrm/vdrm_virtgpu.c, src/drm/drm-uapi/virtgpu_drm.h (mesa

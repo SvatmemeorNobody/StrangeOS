@@ -1,0 +1,55 @@
+StrangeOS License
+
+Copyright (c) 2026 StrangeOS owner. All rights reserved.
+
+1. Ownership
+   StrangeOS source code, assets, and design in this repository are owned by
+   the StrangeOS owner, unless a file or section says otherwise.
+
+2. Permission needed
+   If you want to use, copy, modify, publish, distribute, sublicense, sell, or
+   base your own project/work off StrangeOS code, you must ask the owner first
+   and get explicit permission.
+
+3. MIT carve-outs
+   The following parts are available under the MIT License (see below):
+   - ExitBootServices (EBS) handling / boot handoff patterns
+   - PIT timer setup/use
+   - Threading/scheduler basics
+   - Boot flow / early boot bring-up patterns
+
+   If there is any doubt, ask the owner which files/sections count as a
+   carve-out.
+
+4. Third-party code
+   Third-party components keep their own licenses (for example BearSSL and
+   other vendored/upstream code). Those licenses still apply.
+
+5. No warranty
+   THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   OWNER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+---------------------------------------------------------------------------
+MIT License (applies only to carve-outs listed in Section 3)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
