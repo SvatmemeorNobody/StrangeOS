@@ -1,19 +1,16 @@
-# LEmu dynamic ELF runtime manifest (x86_64)
-# ONLY WHEN INTERNET IS AVAILABLE!!!
-# Place files under /LAYERS/LEMU/ inside StrangeOS (same paths).
+# StrangeOS LEmu dynamic runtime files (basic set)
+# Source-of-truth files are in layers/pull/runtime/ (committed to repo).
+# Download/copy ONCE, keep on disk in /LAYERS/LEMU. No boot download.
+# ONLY WHEN INTERNET IS AVAILABLE.
 
-[musl-minimal]
-/lib/ld-musl-x86_64.so.1
+[files]
+# musl dynamic
+runtime/ld-musl-x86_64.so.1 -> /lib/ld-musl-x86_64.so.1
 
-[glibc-minimal]
-/lib64/ld-linux-x86-64.so.2
-/lib/x86_64-linux-gnu/libc.so.6
-/lib/x86_64-linux-gnu/libm.so.6
-/lib/x86_64-linux-gnu/libdl.so.2
-/lib/x86_64-linux-gnu/libpthread.so.0
-/lib/x86_64-linux-gnu/librt.so.1
-
-[notes]
-- Static ELF64 musl binaries work without these.
-- Dynamically linked binaries need the matching loader + libs.
-- Keep total basic set under ~100MB.
+# glibc dynamic (minimal)
+runtime/ld-linux-x86-64.so.2 -> /lib64/ld-linux-x86-64.so.2
+runtime/libc.so.6 -> /lib64/libc.so.6
+runtime/libm.so.6 -> /lib64/libm.so.6
+runtime/libdl.so.2 -> /lib64/libdl.so.2
+runtime/libpthread.so.0 -> /lib64/libpthread.so.0
+runtime/librt.so.1 -> /lib64/librt.so.1

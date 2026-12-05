@@ -1,81 +1,44 @@
-#!/usr/bin/env sh
-set -eu
+#!/usr/bin/env bash
+set -euo pipefail
+# StrangeOS LEmu dynamic runtime pull/copy helper.
+# ONLY WHEN INTERNET IS AVAILABLE if you use --download mode.
+# Default mode copies from ./runtime (already in repo) to /LAYERS/LEMU.
+# Download/copy ONCE, keep on disk. No boot download.
 
-# Pull/copy runtime files needed for dynamically linked Linux x86_64 ELF binaries.
-# ONLY WHEN INTERNET IS AVAILABLE!!!
-# This script does NOT run at boot. Run it manually on a Linux host.
+MODE="${1:-local}"   # local | download
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+DEST="${DEST:-/LAYERS/LEMU}"
 
-MODE="${1:-musl}"   # musl | glibc | check
-DEST="${2:-./out/LAYERS/LEMU}"
-
-say() { printf '%s\n' "$*"; }
-need_net() {
-  # Only do network actions when explicitly requested and connectivity exists.
-  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-    say "No curl/wget found. Internet pull unavailable."
-    return 1
-  fi
-  # quick connectivity probe (fails fast if offline)
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 3 https://example.com >/dev/null 2>&1 || return 1
-  else
-    wget -q -T 3 -O /dev/null https://example.com >/dev/null 2>&1 || return 1
-  fi
-  return 0
-}
-
-copy_from_host() {
-  src="$1"
-  dst="$DEST$1"
+copy_one() {
+  local src="$1" dst="$2" name="$3"
+  mkdir -p "$(dirname "$dst")"
   if [ -f "$src" ]; then
-    mkdir -p "$(dirname "$dst")"
-    cp -L "$src" "$dst"
-    say "copied: $src"
-    return 0
+    cp -f "$src" "$dst"
+    echo "ok  $name -> $dst"
+  else
+    echo "miss $name ($src)"
   fi
-  return 1
 }
 
-say "LEmu dynamic runtime helper (ONLY WHEN INTERNET IS AVAILABLE!!!)"
-say "mode=$MODE dest=$DEST"
+mkdir -p "$DEST/lib" "$DEST/lib64"
 
-mkdir -p "$DEST"
-
-case "$MODE" in
-  musl)
-    if copy_from_host /lib/ld-musl-x86_64.so.1; then
-      say "musl runtime ready."
-      exit 0
-    fi
-    say "Musl loader not found on host."
-    say "If internet is available, install musl on host (e.g. Arch: sudo pacman -S musl) then rerun."
-    ;;
-  glibc)
-    for f in /lib64/ld-linux-x86-64.so.2 \
-             /lib/x86_64-linux-gnu/libc.so.6 \
-             /lib/x86_64-linux-gnu/libm.so.6 \
-             /lib/x86_64-linux-gnu/libdl.so.2 \
-             /lib/x86_64-linux-gnu/libpthread.so.0 \
-             /lib/x86_64-linux-gnu/librt.so.1; do
-      copy_from_host "$f" || say "missing on host: $f"
-    done
-    say "glibc runtime copy attempt finished (host-provided files only)."
-    ;;
-  check)
-    say "Checking expected files in $DEST"
-    for f in /lib/ld-musl-x86_64.so.1 /lib64/ld-linux-x86-64.so.2; do
-      if [ -f "$DEST$f" ]; then say "ok: $f"; else say "missing: $f"; fi
-    done
-    ;;
-  *)
-    say "Usage: $0 [musl|glibc|check] [dest]"
-    exit 2
-    ;;
-esac
-
-if need_net; then
-  say "Internet detected, but this script intentionally does not auto-download distro libs."
-  say "Use your distro packages/mirrors manually, then place files into $DEST (see manifest.txt)."
-else
-  say "No internet detected. Skipping any download. (This is required by policy.)"
+if [ "$MODE" = "--download" ] || [ "$MODE" = "download" ]; then
+  command -v curl >/dev/null || { echo "curl required for --download"; exit 1; }
+  curl -fsS --max-time 3 https://raw.githubusercontent.com/SvatmemeorNobody/StrangeOS/main/layers/pull/manifest.txt >/dev/null \
+    || { echo "No internet / repo unavailable. Aborting."; exit 1; }
+  BASE="https://raw.githubusercontent.com/SvatmemeorNobody/StrangeOS/main/layers/pull/runtime"
+  for f in ld-musl-x86_64.so.1; do curl -fsSL "$BASE/$f" -o "$DEST/lib/$f" && echo "ok $f"; done
+  for f in ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1; do curl -fsSL "$BASE/$f" -o "$DEST/lib64/$f" && echo "ok $f"; done
+  echo "Done. Files kept in $DEST"
+  exit 0
 fi
+
+# local copy from repo runtime/
+copy_one "$ROOT/runtime/ld-musl-x86_64.so.1" "$DEST/lib/ld-musl-x86_64.so.1" "musl loader"
+copy_one "$ROOT/runtime/ld-linux-x86-64.so.2" "$DEST/lib64/ld-linux-x86-64.so.2" "glibc ld-linux"
+copy_one "$ROOT/runtime/libc.so.6" "$DEST/lib64/libc.so.6" "glibc libc"
+copy_one "$ROOT/runtime/libm.so.6" "$DEST/lib64/libm.so.6" "glibc libm"
+copy_one "$ROOT/runtime/libdl.so.2" "$DEST/lib64/libdl.so.2" "glibc libdl"
+copy_one "$ROOT/runtime/libpthread.so.0" "$DEST/lib64/libpthread.so.0" "glibc libpthread"
+copy_one "$ROOT/runtime/librt.so.1" "$DEST/lib64/librt.so.1" "glibc librt"
+echo "Done. Files kept in $DEST"
