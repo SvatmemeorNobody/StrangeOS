@@ -1,0 +1,19 @@
+# LEmu dynamic ELF runtime manifest (x86_64)
+# ONLY WHEN INTERNET IS AVAILABLE!!!
+# Place files under /LAYERS/LEMU/ inside StrangeOS (same paths).
+
+[musl-minimal]
+/lib/ld-musl-x86_64.so.1
+
+[glibc-minimal]
+/lib64/ld-linux-x86-64.so.2
+/lib/x86_64-linux-gnu/libc.so.6
+/lib/x86_64-linux-gnu/libm.so.6
+/lib/x86_64-linux-gnu/libdl.so.2
+/lib/x86_64-linux-gnu/libpthread.so.0
+/lib/x86_64-linux-gnu/librt.so.1
+
+[notes]
+- Static ELF64 musl binaries work without these.
+- Dynamically linked binaries need the matching loader + libs.
+- Keep total basic set under ~100MB.
