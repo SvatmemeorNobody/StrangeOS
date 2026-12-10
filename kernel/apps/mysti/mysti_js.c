@@ -65,6 +65,7 @@ struct MystiJSCtx {
      * simply that the thing a browser is FOR did not exist. */
     JEnv *g;
     JObj *doc;
+    JObj *win;   /* window/globalThis object */
 
      
     long long now_ms;
@@ -320,7 +321,7 @@ typedef struct {
 static const char *JS_KEYWORDS[] = {
     "var","let","const","function","return","if","else","for","while","do",
     "break","continue","true","false","null","undefined","new","typeof",
-    "delete","void","in","of","this","instanceof", 0
+    "delete","void","in","of","this","instanceof","switch","case","default", 0
 };
 
 static int js_is_ident_start(int ch) {
@@ -335,7 +336,7 @@ static int js_lex_eq(const char *lit, const char *p, int n) {
 
  
 static const char *JS_PUNCT[] = {
-    "===","!==","**=","...","<<=",">>=",
+    "===","!==","**=","...","<<=",">>=","&=","|=","^=",
     "==","!=","<=",">=","&&","||","++","--","+=","-=","*=","/=","%=","**",
     "=>","<<",">>","??",
     "+","-","*","/","%","=","<",">","!","&","|","^","~","?",":",".","(",")",
@@ -455,6 +456,40 @@ static int js_lex(Lexer *L, const char *src, int len) {
             continue;
         }
 
+        /* Regex literal: a '/' where an expression may start. We don't implement
+         * regex semantics, but consuming it as an opaque string keeps real-world
+         * scripts (which use /re/.test(...) for feature detection) parseable. */
+        if (ch == '/' && L->ntok > 0) {
+            Token *prev = &L->tok[L->ntok - 1];
+            int expr_start = 0;
+            if (prev->kind == T_PUNCT) {
+                const char *q = prev->text;
+                expr_start = (q[0]=='(' || q[0]==',' || q[0]=='=' || q[0]==':' ||
+                              q[0]=='[' || q[0]=='!' || q[0]=='?' || q[0]=='{' ||
+                              q[0]==';' || q[0]=='+' || q[0]=='-' || q[0]=='*' ||
+                              q[0]=='%' || q[0]=='&' || q[0]=='|' || q[0]=='^');
+            } else if (prev->kind == T_KEYWORD) {
+                static const char *kw[] = {"return","typeof","case","delete","void","new","in","of",0};
+                for (int k=0; kw[k]; k++) if (js_lex_eq(kw[k], prev->text, prev->len) && (int)strlen(kw[k])==prev->len) { expr_start=1; break; }
+            }
+            if (expr_start) {
+                const char *ps = L->p + 1;
+                const char *pp = ps;
+                while (pp < L->end && *pp != '/') { if (*pp=='\\' && pp+1<L->end) pp++; pp++; }
+                if (pp < L->end) {
+                    const char *pe = pp;
+                    pp++;
+                    while (pp < L->end && js_is_ident((unsigned char)*pp)) pp++;
+                    t.kind = T_STR;
+                    t.text = js_lex_intern(L, ps, (int)(pe - ps));
+                    t.len = (int)(pe - ps);
+                    L->p = pp;
+                    if (!t.text || !js_lex_push(L, t)) return 0;
+                    continue;
+                }
+            }
+        }
+
         int matched = 0;
         for (int i = 0; JS_PUNCT[i]; i++) {
             int n = (int)strlen(JS_PUNCT[i]);
@@ -482,7 +517,7 @@ typedef enum {
     N_CALL, N_MEMBER, N_INDEX, N_ARRAY, N_OBJECT, N_FUNC, N_NEW, N_PREOP,
     /* statements */
     N_PROGRAM, N_BLOCK, N_VAR, N_EXPRSTMT, N_IF, N_FOR, N_FOROF, N_WHILE,
-    N_DOWHILE, N_BREAK, N_CONT, N_RET, N_EMPTY
+    N_DOWHILE, N_BREAK, N_CONT, N_RET, N_EMPTY, N_SWITCH
 } NdKind;
 
 typedef struct Node Node;
@@ -521,6 +556,7 @@ typedef struct Node {
         struct { PropDef *props; int n; } obj;
         struct { char *name; NodeList params; Node *body; JEnv *env; } fn;
         struct { Node *arg; } ret;
+        struct { Node *expr; Node **cases; Node **bodies; int n; int defidx; } sw;
     } u;
 } Node;
 
@@ -620,6 +656,7 @@ static Node *parse_primary(Parser *P) {
             Node *e = parse_assign(P);
             if (!e || !js_list_push(P->c, &items, e)) return 0;
             if (!eat_p(P, ",")) break;
+            if (is_p(P, "]")) break;   /* trailing comma */
         }
         if (!eat_p(P, "]")) { js_err(P->c, "expected ]", 0); return 0; }
         n->u.arr.items = items.v; n->u.arr.n = items.n;
@@ -669,6 +706,7 @@ static Node *parse_primary(Parser *P) {
             props[np].val = v; props[np].keyexpr = keyexpr;
             np++;
             if (!eat_p(P, ",")) break;
+            if (is_p(P, "}")) break;   /* trailing comma */
         }
         if (!eat_p(P, "}")) { js_err(P->c, "expected }", 0); return 0; }
         n->u.obj.props = props; n->u.obj.n = np;
@@ -714,6 +752,7 @@ static Node *parse_postfix(Parser *P) {
                 Node *a = parse_assign(P);
                 if (!a || !js_list_push(P->c, &args, a)) return 0;
                 if (!eat_p(P, ",")) break;
+                if (is_p(P, ")")) break;   /* trailing comma */
             }
             n->u.call.args = args.v; n->u.call.nargs = args.n;
             if (!eat_p(P, ")")) { js_err(P->c, "expected )", 0); return 0; }
@@ -744,14 +783,20 @@ static Node *parse_unary(Parser *P) {
         n->u.bin.a = t;
         return n;
     }
-    if (is_p(P, "!") || is_p(P, "-") || is_p(P, "+") || is_p(P, "~") || is_kw(P, "typeof")) {
-        int op = is_p(P,"!") ? 1 : is_p(P,"-") ? 2 : is_p(P,"+") ? 3 : is_p(P,"~") ? 4 : 5;
+    if (is_p(P, "!") || is_p(P, "-") || is_p(P, "+") || is_p(P, "~") || is_kw(P, "typeof") || is_kw(P, "void")) {
+        int op = is_p(P,"!") ? 1 : is_p(P,"-") ? 2 : is_p(P,"+") ? 3 : is_p(P,"~") ? 4 : is_kw(P,"void") ? 6 : 5;
         P->i++;
         Node *n = js_node(P->c, N_UNARY);
         if (!n) return 0;
         n->u.bin.op = op;
         n->u.bin.a = parse_unary(P);
         return n->u.bin.a ? n : 0;
+    }
+    /* `new Foo(...)` / `delete x`: our object model has no constructors, so
+     * treat these as a plain call/expression rather than refusing the script. */
+    if (is_kw(P, "new") || is_kw(P, "delete")) {
+        P->i++;
+        return parse_postfix(P);
     }
     return parse_postfix(P);
 }
@@ -762,6 +807,20 @@ static Node *parse_binary(Parser *P, int min) {
     if (!lhs) return 0;
     for (;;) {
         Token *t = pk(P, 0);
+        /* `in` / `instanceof` as relational binary operators */
+        if (t->kind == T_KEYWORD && (is_kw(P, "in") || is_kw(P, "instanceof"))) {
+            int isinst = is_kw(P, "instanceof");
+            if (7 < min) break;
+            P->i++;
+            Node *rhs = parse_binary(P, 8);
+            if (!rhs) return 0;
+            Node *n = js_node(P->c, N_BIN);
+            if (!n) return 0;
+            n->u.bin.a = lhs; n->u.bin.b = rhs;
+            n->u.bin.op = isinst ? 301 : 300;
+            lhs = n;
+            continue;
+        }
         if (t->kind != T_PUNCT) break;
         const char *op = t->text; int olen = t->len;
         int prec = 0;
@@ -817,10 +876,45 @@ static Node *parse_cond(Parser *P) {
 }
 
 static Node *parse_assign(Parser *P) {
+    /* Arrow functions: (a,b) => expr, (a) => {..}, x => expr.
+     * Try a lookahead before falling back to a normal assignment expression. */
+    {
+        int save = P->i;
+        NodeList ap = {0};
+        int ok = 0;
+        if (is_p(P, "(")) {
+            if (parse_params(P, &ap) && is_p(P, "=>")) ok = 1;
+        } else if (pk(P,0)->kind == T_IDENT && pk(P,1) && pk(P,1)->kind == T_PUNCT
+                   && js_lex_eq("=>", pk(P,1)->text, pk(P,1)->len) && pk(P,1)->len == 2) {
+            Node *p = js_node(P->c, N_IDENT);
+            if (p) { p->u.str = pk(P,0)->text; if (js_list_push(P->c, &ap, p)) { P->i++; ok = 1; } }
+        }
+        if (ok) {
+            P->i++;  /* past => */
+            Node *fn = js_node(P->c, N_FUNC);
+            if (fn) {
+                fn->u.fn.name = "";
+                fn->u.fn.params = ap;
+                if (is_p(P, "{")) fn->u.fn.body = parse_block(P);
+                else {
+                    Node *expr = parse_assign(P);
+                    Node *blk = js_node(P->c, N_BLOCK);
+                    if (blk && expr) {
+                        Node *ret = js_node(P->c, N_RET);
+                        if (ret) { ret->u.ret.arg = expr; js_list_push(P->c, (NodeList *)&blk->u.arr.items, ret); }
+                        fn->u.fn.body = blk;
+                    }
+                }
+                if (fn->u.fn.body) return fn;
+            }
+        }
+        P->i = save;
+    }
     /* left = ... */
     Node *lhs = parse_cond(P);
     if (!lhs) return 0;
-    static const char *A[] = {"=","+=","-=","*=","/=","%=","**=",0};
+    static const char *A[] = {"=","+=","-=","*=","/=","%=","**=",
+                              "&=","|=","^=","<<=",">>=",0};
     Token *t = pk(P, 0);
     if (t->kind == T_PUNCT) for (int i = 0; A[i]; i++)
         if ((int)strlen(A[i]) == t->len && js_lex_eq(A[i], t->text, t->len)) {
@@ -837,7 +931,22 @@ static Node *parse_assign(Parser *P) {
 }
 
  
-static Node *parse_expr(Parser *P) { return parse_assign(P); }
+static Node *parse_expr(Parser *P) {
+    Node *e = parse_assign(P);
+    if (!e) return 0;
+    /* comma operator: a, b, c (common in minified code) */
+    while (is_p(P, ",")) {
+        P->i++;
+        if (is_p(P, ")") || is_p(P, "]") || is_p(P, "}") || is_p(P, ";")) break; /* trailing comma */
+        Node *r = parse_assign(P);
+        if (!r) return 0;
+        Node *n = js_node(P->c, N_BIN);
+        if (!n) return 0;
+        n->u.bin.a = e; n->u.bin.b = r; n->u.bin.op = (int)(unsigned char)',';
+        e = n;
+    }
+    return e;
+}
 
 static Node *parse_block(Parser *P) {
     if (!eat_p(P, "{")) { js_err(P->c, "expected {", 0); return 0; }
@@ -872,6 +981,13 @@ static Node *parse_stmt(Parser *P) {
 
     if (is_p(P, ";")) { P->i++; return js_node(P->c, N_EMPTY); }
     if (is_p(P, "{")) return parse_block(P);
+
+    /* labeled statement: `name: stmt` (used by minified Google code) */
+    if (t->kind == T_IDENT && pk(P,1) && pk(P,1)->kind == T_PUNCT
+        && js_lex_eq(":", pk(P,1)->text, pk(P,1)->len) && pk(P,1)->len == 1) {
+        P->i += 2;
+        return parse_stmt(P);   /* execute the labeled statement directly */
+    }
 
     if (is_kw(P, "var") || is_kw(P, "let") || is_kw(P, "const")) {
         int isconst = is_kw(P, "const");
@@ -920,6 +1036,51 @@ static Node *parse_stmt(Parser *P) {
         if (!eat_p(P, ")")) { js_err(P->c, "expected )", 0); return 0; }
         n->u.ifn.then = parse_stmt(P);
         if (is_kw(P, "else")) { P->i++; n->u.ifn.els = parse_stmt(P); }
+        return n;
+    }
+
+    if (is_kw(P, "switch")) {
+        P->i++;
+        Node *n = js_node(P->c, N_SWITCH);
+        if (!n || !eat_p(P, "(")) { js_err(P->c, "expected ( after switch", 0); return 0; }
+        n->u.sw.expr = parse_expr(P);
+        if (!eat_p(P, ")") || !eat_p(P, "{")) { js_err(P->c, "expected ) { after switch", 0); return 0; }
+        Node **cases = 0, **bodies = 0; int nc = 0, cap = 0, defidx = -1;
+        while (!is_p(P, "}") && pk(P,0)->kind != T_EOF) {
+            if (is_kw(P, "case")) {
+                P->i++;
+                Node *ce = parse_expr(P);
+                if (!eat_p(P, ":")) { js_err(P->c, "expected : after case", 0); return 0; }
+                Node *body = js_node(P->c, N_BLOCK);
+                if (!ce || !body) return 0;
+                while (!is_p(P, "}") && !is_kw(P,"case") && !is_kw(P,"default") && pk(P,0)->kind != T_EOF) {
+                    Node *st = parse_stmt(P); if (!st) return 0;
+                    if (!js_list_push(P->c, (NodeList *)&body->u.arr.items, st)) return 0;
+                }
+                if (nc >= cap) { int nn = cap ? cap*2 : 4;
+                    Node **c2 = js_alloc(P->c, (size_t)nn*sizeof(Node*)); Node **b2 = js_alloc(P->c, (size_t)nn*sizeof(Node*));
+                    if (!c2 || !b2) return 0;
+                    for(int q=0;q<nc;q++){c2[q]=cases[q];b2[q]=bodies[q];}
+                    cases=c2; bodies=b2; cap=nn; }
+                cases[nc] = ce; bodies[nc] = body; nc++;
+            } else if (is_kw(P, "default")) {
+                P->i++; if (!eat_p(P, ":")) return 0;
+                defidx = nc;
+                Node *body = js_node(P->c, N_BLOCK); if (!body) return 0;
+                while (!is_p(P, "}") && !is_kw(P,"case") && !is_kw(P,"default") && pk(P,0)->kind != T_EOF) {
+                    Node *st = parse_stmt(P); if (!st) return 0;
+                    if (!js_list_push(P->c, (NodeList *)&body->u.arr.items, st)) return 0;
+                }
+                if (nc >= cap) { int nn = cap ? cap*2 : 4;
+                    Node **c2 = js_alloc(P->c, (size_t)nn*sizeof(Node*)); Node **b2 = js_alloc(P->c, (size_t)nn*sizeof(Node*));
+                    if (!c2 || !b2) return 0;
+                    for(int q=0;q<nc;q++){c2[q]=cases[q];b2[q]=bodies[q];}
+                    cases=c2; bodies=b2; cap=nn; }
+                cases[nc] = 0; bodies[nc] = body; nc++;
+            } else { js_err(P->c, "expected case or default", 0); return 0; }
+        }
+        if (!eat_p(P, "}")) return 0;
+        n->u.sw.cases = cases; n->u.sw.bodies = bodies; n->u.sw.n = nc; n->u.sw.defidx = defidx;
         return n;
     }
 
@@ -1212,6 +1373,8 @@ static JValue binop(MystiJSCtx *c, int op, JValue a, JValue b) {
     int two = op >= 200;
     int o = two ? (op - 200) : op;
 
+    if (op == 300 || op == 301) return jv_bool(0);   /* in / instanceof: no real objects */
+    if (!two && o == ',') return b;   /* comma operator: value of rhs */
     if (two && o == '&') return jv_bool(js_truthy(a) && js_truthy(b));
     if (two && o == '|') return jv_bool(js_truthy(a) || js_truthy(b));
     if (two && o == '*' ) {  /* ** */
@@ -1355,6 +1518,18 @@ static JValue eval(MystiJSCtx *c, Node *n, JEnv *env, int depth) {
         if (js_truthy(a)) return a;
         return eval(c, n->u.bin.b, env, depth);
     }
+    case N_SWITCH: {
+        JValue sv = eval(c, n->u.sw.expr, env, depth);
+        int pick = -1;
+        for (int i = 0; i < n->u.sw.n; i++) {
+            if (!n->u.sw.cases[i]) continue;
+            JValue cv = eval(c, n->u.sw.cases[i], env, depth);
+            if (js_truthy(binop(c, 200 + (int)(unsigned char)'=', cv, sv))) { pick = i; break; }
+        }
+        if (pick < 0) pick = n->u.sw.defidx;
+        if (pick >= 0) return eval(c, n->u.sw.bodies[pick], env, depth);
+        return jv_undef();
+    }
     case N_UNARY: {
         JValue a = eval(c, n->u.bin.a, env, depth);
         switch (n->u.bin.op) {
@@ -1362,6 +1537,7 @@ static JValue eval(MystiJSCtx *c, Node *n, JEnv *env, int depth) {
         case 2: return jv_num(-js_to_num(c, a));
         case 3: return jv_num(js_to_num(c, a));
         case 4: return jv_num(~js_to_num(c, a));
+        case 6: return jv_undef();   /* void x */
         default: {
             JValue r = jv_undef();
             if (a.kind == JV_STR) r = jv_str(js_str(c, "string"));
@@ -1407,7 +1583,7 @@ static JValue eval(MystiJSCtx *c, Node *n, JEnv *env, int depth) {
             }
             return v;
         }
-        static const char *OPS[] = {"+","-","*","/","%","**"};
+        static const char *OPS[] = {"+","-","*","/","%","**","&","|","^","<<",">>"};
         int oi = n->u.bin.op - 1;
         JValue cur;
         Node *lhs = n->u.bin.a;
@@ -2476,6 +2652,7 @@ int mysti_js_run_n(const char *src, int len, char *out_html, int out_max,
     {
         JObj *wo = new_obj(c);
         if (wo) {
+            c->win = wo;
             JValue wv; wv.kind = JV_OBJ; wv.v.o = wo;
             env_set(c, g, "window", wv);
             env_set(c, g, "globalThis", wv);
@@ -2488,10 +2665,40 @@ int mysti_js_run_n(const char *src, int len, char *out_html, int out_max,
             obj_set(c, wo, "window", wv);
         }
     }
-    {   /* navigator.userAgent */
-        static const char UA[] = "StrangeOS/" STRANGEOS_VERSION_STRING " Mysti/1.0";
+    {   /* navigator: match the HTTP UA so sites don't serve a no-JS fallback */
+        static const char UA[] = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                                 "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
         JValue v; v.kind = JV_STR; v.v.s = js_strn(c, UA, (int)sizeof UA - 1);
-        if (v.v.s && c->nav) obj_set(c, c->nav, "userAgent", v);
+        if (v.v.s && c->nav) {
+            obj_set(c, c->nav, "userAgent", v);
+            v.v.s = js_strn(c, "5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36", 93);
+            obj_set(c, c->nav, "appVersion", v);
+            v.v.s = js_strn(c, "Netscape", 8); obj_set(c, c->nav, "appName", v);
+            v.v.s = js_strn(c, "Linux x86_64", 12); obj_set(c, c->nav, "platform", v);
+            v.v.s = js_strn(c, "en-US", 5); obj_set(c, c->nav, "language", v);
+            v.kind = JV_NUM; v.v.n = 1 * JS_SCALE; obj_set(c, c->nav, "hardwareConcurrency", v);
+        }
+    }
+    {   /* feature-detection flags: sites probe these before serving full pages */
+        JObj *wo = c->win;
+        if (wo) {
+            JValue yes; yes.kind = JV_BOOL; yes.v.b = 1;
+            JObj *css = new_obj(c);
+            if (css) {
+                obj_set(c, css, "supports", yes);
+                obj_set(c, css, "escape", yes);
+                JValue cv; cv.kind = JV_OBJ; cv.v.o = css;
+                obj_set(c, wo, "CSS", cv);
+            }
+            JValue f; f.kind = JV_FUN; f.v.f = 0;
+            obj_set(c, wo, "Promise", f);
+            obj_set(c, wo, "Symbol", f);
+            obj_set(c, wo, "Map", f);
+            obj_set(c, wo, "Set", f);
+            obj_set(c, wo, "fetch", f);
+            JValue n; n.kind = JV_NUM; n.v.n = 1 * JS_SCALE;
+            obj_set(c, wo, "devicePixelRatio", n);
+        }
     }
     js_host_refresh(c);
      

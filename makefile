@@ -79,14 +79,19 @@ OBJS = boot/boot.o \
        kernel/net/tls/tls.o \
        kernel/mem/paging.o \
        kernel/exec/self.o \
+       kernel/exec/lemu.o \
+       kernel/exec/wemu.o \
        kernel/exec/run_stub.o \
        kernel/apps/layermgr/layermgr.o \
+       kernel/apps/lemumgr/lemumgr.o \
        kernel/apps/editor/editor.o \
        kernel/apps/editor/edlex.o \
        kernel/apps/editor/filetree.o \
        kernel/apps/editor/terminal.o \
        kernel/apps/editor/disasmview.o \
        kernel/apps/mysti/mysti.o \
+       kernel/lib/img/img.o \
+       kernel/lib/img/tinflate.o \
        kernel/apps/mysti/mysti_html.o \
        kernel/apps/mysti/mysti_css.o \
        kernel/apps/mysti/mysti_js.o \
@@ -94,6 +99,7 @@ OBJS = boot/boot.o \
        kernel/lib/dbg/dbg.o \
        kernel/lib/dynload/dynload.o \
        kernel/lib/dbg/dbg_syms.o \
+       kernel/lib/x11/x11.o \
        kernel/apps/files/files.o \
        kernel/lib/fsbrowse/fsbrowse.o \
       kernel/lib/superanim/superanim.o \
@@ -355,11 +361,20 @@ endif
 	@mmd -i disk.img@@$$(( $(DATA_LBA) * 512 )) ::/HOME 2>/dev/null || true
 	@mcopy -i disk.img@@$$(( $(DATA_LBA) * 512 )) userland/mysti_home/hi.html ::/HOME/HI.HTML
 	@echo "  IMG  ::/MYSTI/WELCOME.HTML ::/MYSTI/GUIDE.HTML ::/MYSTI/CSS.HTML ::/MYSTI/VISUAL.HTML ::/MYSTI/BOXES.HTML ::/MYSTI/CSS2.HTML ::/MYSTI/LOGO.HTML ::/MYSTI/TETRIS.HTML"
-	@for f in hello.self gamecenter.self pong.self snake.self tetris.self asm.self imgview.self notepad.self; do \
+	@for f in hello.self gamecenter.self pong.self snake.self tetris.self asm.self imgview.self notepad.self xclock.self; do \
 		[ -e "userland/$$f" ] || continue; \
 		mcopy -i disk.img@@$$(( $(DATA_LBA) * 512 )) "userland/$$f" ::/$$f || exit 1; \
 		echo "  IMG  ::/$$f"; \
 	done
+	@mmd -i disk.img@@$$(( $(DATA_LBA) * 512 )) ::/LAYERS 2>/dev/null || true
+	@mmd -i disk.img@@$$(( $(DATA_LBA) * 512 )) ::/LAYERS/LEMU 2>/dev/null || true
+	@if [ -f userland/test_elf.c ]; then \
+		clang --target=x86_64-unknown-none -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone -mno-sse -mno-sse2 -fno-pic -fno-pie -O2 -Wall -Wextra -Iuserland/lib -c userland/test_elf.c -o /tmp/opencode/test_elf.o && \
+		ld.lld -T userland/lib/strange.ld --oformat=elf64-x86-64 -o /tmp/opencode/test.elf /tmp/opencode/test_elf.o && \
+		mcopy -o -i disk.img@@$$(( $(DATA_LBA) * 512 )) /tmp/opencode/test.elf ::/TEST.ELF && \
+		mcopy -o -i disk.img@@$$(( $(DATA_LBA) * 512 )) /tmp/opencode/test.elf ::/LAYERS/LEMU/TEST.ELF && \
+		echo "  IMG  ::/TEST.ELF ::/LAYERS/LEMU/TEST.ELF"; \
+	fi
 	@echo "  IMG  disk.img: P1 ESP LBA $(ESP_LBA) (FAT32), P2 data LBA $(DATA_LBA) (FAT32), P3 strangefs LBA $(SFS_LBA) (SFS)"
 
 clean:

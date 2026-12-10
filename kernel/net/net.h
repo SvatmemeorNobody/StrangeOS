@@ -61,7 +61,9 @@ void    net_tcp_close(int s);
 int     http_get(const char *url, char *out, int out_max, int *out_len);
 
  
-#define NET_UA "StrangeOS/1.0 (x86_64) Mysti/1.0"
+/* A browser UA: sites like Google serve their full modern page only to a
+ * recognized browser. With a custom UA they serve a basic text-only version. */
+#define NET_UA "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
 /* Raw UDP helpers used by DHCP */
 int     net_udp_send_raw(const UINT8 *dst_mac,

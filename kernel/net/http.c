@@ -213,7 +213,7 @@ int http_get(const char *url, char *out, int out_max, int *out_len) {
 
     for (int hop = 0; hop < 10; hop++) {
         char host[128];
-        char path[256];
+        static char path[1536];
         UINT16 port;
         int rc = parse_url(cur, host, sizeof(host), &port, path, sizeof(path));
         if (rc != 0) return rc;
@@ -231,20 +231,21 @@ int http_get(const char *url, char *out, int out_max, int *out_len) {
         if (sock < 0) return -11;
 
  
-    char req[512];
+    static char req[2048];
     int n = 0;
     const char *pfx = "GET ";
     for (int i = 0; pfx[i]; i++) req[n++] = pfx[i];
-    for (int i = 0; path[i] && n < 380; i++) req[n++] = path[i];
+    for (int i = 0; path[i] && n < 1600; i++) req[n++] = path[i];
     const char *mid = " HTTP/1.1\r\nHost: ";
     for (int i = 0; mid[i]; i++) req[n++] = mid[i];
-    for (int i = 0; host[i] && n < 440; i++) req[n++] = host[i];
+    for (int i = 0; host[i] && n < 1700; i++) req[n++] = host[i];
      
     const char *end = "\r\nUser-Agent: " NET_UA
-                      "\r\nAccept: text/html,application/xhtml+xml,*/*"
+                      "\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                      "\r\nAccept-Language: en-US,en;q=0.9"
                       "\r\nAccept-Encoding: identity"
                       "\r\nConnection: close\r\n\r\n";
-    for (int i = 0; end[i] && n < 510; i++) req[n++] = end[i];
+    for (int i = 0; end[i] && n < 2040; i++) req[n++] = end[i];
 
         if (net_tcp_send(sock, req, n) < 0) { net_tcp_close(sock); return -12; }
 
@@ -290,7 +291,7 @@ int https_get(const char *url, char *out, int out_max, int *out_len) {
 
     for (int hop = 0; hop < 10; hop++) {
         char host[128];
-        char path[256];
+        static char path[1536];
         UINT16 port;
         int rc = parse_url(cur, host, sizeof(host), &port, path, sizeof(path));
         if (rc != 0) return rc;
@@ -307,20 +308,21 @@ int https_get(const char *url, char *out, int out_max, int *out_len) {
         if (sock < 0) return -11;
 
  
-    char req[512];
+    static char req[2048];
     int n = 0;
     const char *pfx = "GET ";
     for (int i = 0; pfx[i]; i++) req[n++] = pfx[i];
-    for (int i = 0; path[i] && n < 380; i++) req[n++] = path[i];
+    for (int i = 0; path[i] && n < 1600; i++) req[n++] = path[i];
     const char *mid = " HTTP/1.1\r\nHost: ";
     for (int i = 0; mid[i]; i++) req[n++] = mid[i];
-    for (int i = 0; host[i] && n < 440; i++) req[n++] = host[i];
+    for (int i = 0; host[i] && n < 1700; i++) req[n++] = host[i];
      
     const char *end = "\r\nUser-Agent: " NET_UA
-                      "\r\nAccept: text/html,application/xhtml+xml,*/*"
+                      "\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                      "\r\nAccept-Language: en-US,en;q=0.9"
                       "\r\nAccept-Encoding: identity"
                       "\r\nConnection: close\r\n\r\n";
-    for (int i = 0; end[i] && n < 510; i++) req[n++] = end[i];
+    for (int i = 0; end[i] && n < 2040; i++) req[n++] = end[i];
 
         if (tls_write(sock, req, n) < 0) { int e = tls_last_error(); tls_close(sock); return -12000 - e; }
 

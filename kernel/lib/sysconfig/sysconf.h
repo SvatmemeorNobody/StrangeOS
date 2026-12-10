@@ -31,4 +31,20 @@ int sysconf_show_version(void);
 int sysconf_login_required(void);
 int sysconf_login_check(const char *user, const char *pass);
 
+/* LEmu mode: full (default) | sandbox | off. Disabling requires password. */
+#define SYSCONF_LEMU_SANDBOX "lemu_sandbox"
+#define SYSCONF_LEMU_PASS    "lemu_pass_hash"
+#define LEMU_MODE_FULL    0
+#define LEMU_MODE_SANDBOX 1
+#define LEMU_MODE_OFF     2
+int  sysconf_lemu_mode(void);        /* LEMU_MODE_* */
+int  sysconf_lemu_sandbox(void);     /* non-zero if full or sandbox */
+int  sysconf_lemu_set_mode(int mode, const char *password);
+int  sysconf_lemu_set_sandbox(int on, const char *password); /* compat */
+int  sysconf_lemu_has_password(void);
+int  sysconf_lemu_check_password(const char *password);
+int  sysconf_lemu_set_password(const char *password);
+const char *sysconf_lemu_root(void);
+const char *sysconf_lemu_mode_name(void);
+
 #endif

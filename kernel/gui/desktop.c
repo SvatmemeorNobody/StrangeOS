@@ -17,10 +17,11 @@
 #include "../apps/settings/settings.h"
 
 #include "../lib/input/mouse.h"
+#include "../sched/thread.h"
 
 typedef enum {
     F_DESK_THISPC = 0, F_DESK_RECYCLE, F_DESK_LAYERS, F_DESK_SHELL,
-    F_DESK_EDITOR, F_DESK_MYSTI,
+    F_DESK_EDITOR, F_DESK_MYSTI, F_DESK_SETTINGS,
     F_TASK_START, F_TASK_SEARCH, F_TASK_SHELL, F_TASK_SETTINGS,
     F_COUNT
 } FocusId;
@@ -35,6 +36,7 @@ static Rect g_start_tiles[START_APPS];
 static Rect g_start_panel, g_start_search, g_start_power;
 
 static int        g_have_mouse = 0;
+static int        g_desktop_ready = 0;
 static MouseState g_mouse;
 static RtcTime    g_time;
 static volatile int g_redraw_all = 1;
@@ -452,6 +454,9 @@ static void draw_desktop_icons(void){
     Rect *my=&g_items[F_DESK_MYSTI];
     icon_draw(ICON_MYSTI, my->x+my->w/2, my->y+my->h/2-14, 44, T->accent, T->accent);
     label_on_wall("Mysti", my->x+my->w/2, my->y+my->h-22);
+    Rect *se=&g_items[F_DESK_SETTINGS];
+    icon_draw(ICON_SETTINGS, se->x+se->w/2, se->y+se->h/2-14, 44, T->accent, T->accent);
+    label_on_wall("Settings", se->x+se->w/2, se->y+se->h-22);
 }
 
  
@@ -461,7 +466,7 @@ static UINT32 g_under[DSK_TILE_W * DSK_TILE_H];
 
 static void draw_focus_desktop(void){
     if (g_start_open || wm_count() || g_menu_depth) return;
-    if (g_focus > F_DESK_MYSTI) return;
+    if (g_focus > F_DESK_SETTINGS) return;
     const Theme *T=theme_current();
     Rect *r=&g_items[g_focus];
 
@@ -483,6 +488,7 @@ static void draw_focus_desktop(void){
     else if (g_focus==F_DESK_SHELL)  {k=ICON_SHELL;   lbl="StrangeShell";}
     else if (g_focus==F_DESK_EDITOR) {k=ICON_DOC;     lbl="Editor";}
     else if (g_focus==F_DESK_MYSTI)  {k=ICON_MYSTI;  lbl="Mysti";}
+    else if (g_focus==F_DESK_SETTINGS){k=ICON_SETTINGS; lbl="Settings";}
     icon_draw(k,cx,cy,(g_focus==F_DESK_THISPC)?48:44,T->panel_text,T->accent);
     label_on_wall(lbl, r->x+r->w/2, r->y+r->h-22);
 
@@ -819,6 +825,7 @@ static void compute_layout(void){
     g_items[F_DESK_SHELL]  =(Rect){dx, dy+3*(dh+gap),    dw, dh};
     g_items[F_DESK_EDITOR] =(Rect){dx, dy+4*(dh+gap),    dw, dh};
     g_items[F_DESK_MYSTI]  =(Rect){dx, dy+5*(dh+gap),    dw, dh};
+    g_items[F_DESK_SETTINGS]=(Rect){dx, dy+6*(dh+gap),   dw, dh};
     startmenu_layout();
 }
 
@@ -856,6 +863,7 @@ static void launch_focused(void){
         case F_DESK_SHELL:    name="StrangeShell"; break;
         case F_DESK_EDITOR:   name="Editor"; break;
         case F_DESK_MYSTI:    name="Mysti"; break;
+        case F_DESK_SETTINGS: name="Settings"; break;
         case F_TASK_START:    g_start_open=1; g_start_focus=0; return;
         case F_TASK_SEARCH:   g_start_open = 1; g_start_focus = 0; return;
         case F_TASK_SHELL:    name="StrangeShell"; break;
@@ -930,7 +938,7 @@ static void handle_left_press(int mx,int my){
     }
 
     /* Desktop icons */
-    for (int i=F_DESK_THISPC;i<=F_DESK_MYSTI;i++){
+    for (int i=F_DESK_THISPC;i<=F_DESK_SETTINGS;i++){
         if (point_in_rect(mx,my,&g_items[i])) {
              
             fbcon_dbg("desktop: icon ");
@@ -947,7 +955,7 @@ static void handle_right_press(int mx,int my){
     menu_close_all();
     g_ctx_target_focus = -1;
 
-    for (int i=F_DESK_THISPC;i<=F_DESK_MYSTI;i++){
+    for (int i=F_DESK_THISPC;i<=F_DESK_SETTINGS;i++){
         if (point_in_rect(mx,my,&g_items[i])) {
             g_ctx_target_focus = i;
             menu_open_root(icon_menu, 3, mx, my);
@@ -963,7 +971,7 @@ static void handle_right_press(int mx,int my){
 static void focus_move(int dir){
     static const int order[] = {
         F_DESK_THISPC,F_DESK_RECYCLE,F_DESK_LAYERS,F_DESK_SHELL,F_DESK_EDITOR,
-        F_DESK_MYSTI,
+        F_DESK_MYSTI,F_DESK_SETTINGS,
         F_TASK_START,F_TASK_SEARCH,F_TASK_SHELL,F_TASK_SETTINGS
     };
     int n=sizeof(order)/sizeof(order[0]);
@@ -1217,6 +1225,65 @@ static int desktop_login(void) {
     }
 }
 
+static void desktop_blocking_frame_from_state(void){
+    if (!g_desktop_ready) return;
+    if (!g_have_mouse) { redraw(); return; }
+
+    if (g_mouse.moved) {
+        if (wm_handle_move(g_mouse.x, g_mouse.y)) {
+            redraw();
+        } else if (g_menu_depth) {
+            menu_handle_move(g_mouse.x, g_mouse.y);
+            redraw();
+        } else {
+            redraw();
+        }
+    }
+
+    if (g_mouse.left_pressed) {
+        cursor_click(g_mouse.x, g_mouse.y);
+        if (menu_handle_click(g_mouse.x, g_mouse.y)) { redraw(); }
+        else if (wm_handle_left_press(g_mouse.x, g_mouse.y)) { redraw(); }
+        else if (g_start_open && !point_in_rect(g_mouse.x,g_mouse.y,&g_start_panel)) { g_start_open=0; redraw(); }
+    }
+    if (g_mouse.left_released) {
+        if (wm_handle_left_release(g_mouse.x, g_mouse.y)) redraw();
+    }
+    if (g_mouse.right_pressed) {
+        cursor_click(g_mouse.x, g_mouse.y);
+        if (!wm_handle_right_press(g_mouse.x, g_mouse.y)) handle_right_press(g_mouse.x, g_mouse.y);
+        redraw();
+    }
+    if (g_mouse.middle_pressed) {
+        cursor_click(g_mouse.x, g_mouse.y);
+        if (wm_handle_middle_press(g_mouse.x, g_mouse.y)) redraw();
+    }
+    if (g_mouse.wheel || g_mouse.hwheel) {
+        if (wm_handle_wheel(g_mouse.x, g_mouse.y, g_mouse.wheel, g_mouse.hwheel)) redraw();
+    }
+    {
+        const Theme *T = theme_current();
+        if ((T && T->cursor_anim != 0) || cursor_active()) redraw();
+    }
+}
+
+void desktop_pump_blocking(void){
+    if (!g_desktop_ready) return;
+    if (!g_have_mouse) { redraw(); return; }
+    mouse_poll(&g_mouse);
+    desktop_blocking_frame_from_state();
+}
+
+/* Called by X11 pump when it has already polled mouse and forwarded X11
+ * events. Reuses g_mouse state to keep cursor/WM alive without double-poll. */
+void desktop_pump_blocking_nopoll(void){
+    if (!g_desktop_ready) return;
+    desktop_blocking_frame_from_state();
+}
+
+MouseState *desktop_mouse_state(void){ return &g_mouse; }
+int desktop_has_mouse(void){ return g_have_mouse; }
+
 void desktop_run(void){
     gfx_init();
     strangeshell_set_theme_apply(desktop_apply_theme);
@@ -1239,7 +1306,20 @@ void desktop_run(void){
         ps2_mouse_enable(1);
     }
 
+    g_desktop_ready = 1;
     redraw();
+
+
+
+
+
+
+
+
+
+
+
+
 
      
     if (did_login) {
@@ -1397,7 +1477,11 @@ void desktop_run(void){
 
             if (g_mouse.left_pressed)   { cursor_click(g_mouse.x, g_mouse.y); handle_left_press(g_mouse.x, g_mouse.y); }
             if (g_mouse.left_released)  { if (wm_handle_left_release(g_mouse.x, g_mouse.y)) redraw(); }
-            if (g_mouse.right_pressed)  { cursor_click(g_mouse.x, g_mouse.y); handle_right_press(g_mouse.x, g_mouse.y); }
+            if (g_mouse.right_pressed) {
+                cursor_click(g_mouse.x, g_mouse.y);
+                if (!wm_handle_right_press(g_mouse.x, g_mouse.y))
+                    handle_right_press(g_mouse.x, g_mouse.y);
+            }
             if (g_mouse.middle_pressed) { cursor_click(g_mouse.x, g_mouse.y); if (wm_handle_middle_press(g_mouse.x, g_mouse.y)) redraw(); }
             if (g_mouse.wheel || g_mouse.hwheel) {
                 if (wm_handle_wheel(g_mouse.x, g_mouse.y,
@@ -1410,5 +1494,6 @@ void desktop_run(void){
                 if ((T && T->cursor_anim != 0) || cursor_active()) redraw();
             }
         }
+        thread_yield();
     }
 }

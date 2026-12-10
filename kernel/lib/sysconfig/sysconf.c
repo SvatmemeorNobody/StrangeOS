@@ -31,6 +31,8 @@ static Entry g_cfg[SYSCONF_MAX] = {
     { SYSCONF_SHOW_VERSION,       "1",  {0}, 0 },
     { "show_8_3_aliases",         "0",  {0}, 0 },
     { "show_seconds",             "0",  {0}, 0 },
+    { SYSCONF_LEMU_SANDBOX,       "full",{0}, 0 },
+    { SYSCONF_LEMU_PASS,          "",   {0}, 0 },
 };
 
 static const int g_cfg_n = (int)(sizeof(g_cfg) / sizeof(g_cfg[0]));
@@ -192,4 +194,86 @@ int sysconf_login_check(const char *user, const char *pass) {
     if (!same(user, u)) return 0;
     if (!same(pass, p)) return 0;
     return 1;
+}
+
+static void hash_hex(const char *s, char out[17]) {
+    /* FNV-1a 64-bit, stored as 16 hex chars; not plaintext. */
+    UINT64 h = 1469598103934665603ULL;
+    while (*s) { h ^= (UINT8)*s++; h *= 1099511628211ULL; }
+    static const char *hex = "0123456789abcdef";
+    for (int i = 15; i >= 0; i--) { out[i] = hex[h & 0xF]; h >>= 4; }
+    out[16] = 0;
+}
+
+static int lemu_mode_from_str(const char *v) {
+    if (!v || !v[0]) return LEMU_MODE_FULL;
+    if (v[0]=='f' || v[0]=='F') return LEMU_MODE_FULL;
+    if (v[0]=='o' || v[0]=='O') {
+        /* "on" -> sandbox for compat, "off" -> off */
+        if (v[1]=='n' || v[1]=='N') return LEMU_MODE_SANDBOX;
+        if (v[1]=='f' || v[1]=='F') return LEMU_MODE_OFF;
+    }
+    if (v[0]=='s' || v[0]=='S') return LEMU_MODE_SANDBOX; /* sandbox */
+    if (v[0]=='y' || v[0]=='Y' || v[0]=='1') return LEMU_MODE_SANDBOX;
+    if (v[0]=='n' || v[0]=='N' || v[0]=='0') return LEMU_MODE_OFF;
+    return LEMU_MODE_FULL;
+}
+
+int sysconf_lemu_mode(void) {
+    char v[32];
+    if (sysconf_get(SYSCONF_LEMU_SANDBOX, v, sizeof(v)) < 0) return LEMU_MODE_FULL;
+    return lemu_mode_from_str(v);
+}
+
+int sysconf_lemu_sandbox(void) {
+    return sysconf_lemu_mode() != LEMU_MODE_OFF;
+}
+
+const char *sysconf_lemu_mode_name(void) {
+    int m = sysconf_lemu_mode();
+    if (m == LEMU_MODE_FULL) return "full";
+    if (m == LEMU_MODE_SANDBOX) return "sandbox";
+    return "off";
+}
+
+int sysconf_lemu_has_password(void) {
+    char v[64]; sysconf_get(SYSCONF_LEMU_PASS, v, sizeof(v));
+    return v[0] != 0;
+}
+
+int sysconf_lemu_check_password(const char *password) {
+    char v[64], h[17];
+    sysconf_get(SYSCONF_LEMU_PASS, v, sizeof(v));
+    if (v[0] == 0) return 0;
+    if (!password) password = "";
+    hash_hex(password, h);
+    return same(v, h);
+}
+
+int sysconf_lemu_set_password(const char *password) {
+    char h[17];
+    if (!password || !password[0]) return -1;
+    hash_hex(password, h);
+    return sysconf_set(SYSCONF_LEMU_PASS, h);
+}
+
+int sysconf_lemu_set_mode(int mode, const char *password) {
+    if (mode == LEMU_MODE_FULL) return sysconf_set(SYSCONF_LEMU_SANDBOX, "full");
+    if (mode == LEMU_MODE_SANDBOX) return sysconf_set(SYSCONF_LEMU_SANDBOX, "sandbox");
+    /* disabling requires password */
+    if (!sysconf_lemu_has_password()) {
+        if (!password || !password[0]) return -1;
+        if (sysconf_lemu_set_password(password) != 0) return -1;
+    } else {
+        if (!sysconf_lemu_check_password(password)) return -1;
+    }
+    return sysconf_set(SYSCONF_LEMU_SANDBOX, "off");
+}
+
+int sysconf_lemu_set_sandbox(int on, const char *password) {
+    return sysconf_lemu_set_mode(on ? LEMU_MODE_FULL : LEMU_MODE_OFF, password);
+}
+
+const char *sysconf_lemu_root(void) {
+    return sysconf_lemu_sandbox() ? "/LAYERS/LEMU" : "/";
 }

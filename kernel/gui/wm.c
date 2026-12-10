@@ -133,9 +133,10 @@ Window *wm_create(const App *app) {
     if (w->y < 0) w->y = 0;
 
     w->app = app;
-    w->state = kzalloc(4096);
+    w->state = kzalloc(8192);   /* MystiState + future apps need more than 4 KB */
     w->focused = 1;
     w->minimized = 0;
+    w->title[0] = 0;
 
     if (app->open) app->open(w);
 
@@ -212,6 +213,13 @@ static void draw_one(Window *win) {
     int bs = T->border_size;
     UINT32 col_bg = T->win_bg, col_title = T->win_title_bg;
     UINT32 col_ttext = T->win_title_text, col_border = T->win_border;
+    extern const App app_x11win;
+    int is_x11 = (win->app == &app_x11win);
+    if (is_x11) {
+        col_title = win->focused ? RGB(20, 90, 95) : RGB(18, 55, 60);
+        col_ttext = RGB(220, 255, 250);
+        col_border = RGB(40, 160, 150);
+    }
 
      
     const SthTheme *st = (const SthTheme *)T->sth;
@@ -261,14 +269,15 @@ static void draw_one(Window *win) {
         gfx_fill_rounded_rect(win->x, win->y, win->w, ttl + r, r, title_bg);
     }
 
-    gfx_draw_string(win->app->name, win->x + 14, win->y + (ttl - 8)/2,
+    const char *tname = (win->title[0]) ? win->title : win->app->name;
+    gfx_draw_string(tname, win->x + 14, win->y + (ttl - 8)/2,
                     col_ttext);
 
     int by = win->y + ttl / 2;
 
      
     if (T->title_ticks) {
-        int tx0 = win->x + 14 + gfx_string_width(win->app->name, 1) + 10;
+        int tx0 = win->x + 14 + gfx_string_width(tname, 1) + 10;
         int tx1 = win->x + win->w - BTN_MAXIM_X - 10;
         UINT32 tc = wm_blend(title_bg, col_ttext, 115);
         for (int tx = tx0; tx + 1 < tx1; tx += 6)
@@ -323,7 +332,11 @@ static void draw_one(Window *win) {
     int cy = win->y + ttl + 1;
     int cw = win->w - 2;
     int ch = win->h - ttl - 2;
-    if (win->app->draw) win->app->draw(win, cx, cy, cw, ch);
+    if (win->app->draw) {
+        gfx_set_clip(cx, cy, cw, ch);
+        win->app->draw(win, cx, cy, cw, ch);
+        gfx_clear_clip();
+    }
 
      
     if (win->focused) {
@@ -417,8 +430,10 @@ int wm_handle_right_press(int x, int y) {
     wm_bring_to_front(w);
 
      
-    if (w->app->mouse) {
-        Rect c = client_rect(w);
+    Rect c = client_rect(w);
+    if (w->app->context_menu) {
+        w->app->context_menu(w, x - c.x, y - c.y);
+    } else if (w->app->mouse) {
         w->app->mouse(w, x - c.x, y - c.y, WM_MOUSE_RIGHT);
     }
     return 1;

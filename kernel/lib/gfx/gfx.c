@@ -23,6 +23,9 @@ static UINT32 *g_wall = 0;
 static UINT32 *g_work = 0;
 static UINT32 *g_fb   = 0;
 
+static int g_clip_on = 0;
+static int g_clip_x0 = 0, g_clip_y0 = 0, g_clip_x1 = 0, g_clip_y1 = 0;
+
 static int     g_w      = 0;
 static int     g_h      = 0;
 static UINT32  g_stride = 0;
@@ -143,10 +146,27 @@ void gfx_blit(const UINT32 *src, int sx, int sy,
         for (int x = 0; x < w; x++) {
             int tx = dx + x;
             if (tx < 0 || tx >= g_w) continue;
+            if (g_clip_on && (tx < g_clip_x0 || ty < g_clip_y0 || tx >= g_clip_x1 || ty >= g_clip_y1)) continue;
             drow[tx] = srow[x];
         }
     }
 }
+
+/* ---- clip ---- */
+
+void gfx_set_clip(int x, int y, int w, int h) {
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > g_w) x1 = g_w;
+    if (y1 > g_h) y1 = g_h;
+    if (x1 < x0) x1 = x0;
+    if (y1 < y0) y1 = y0;
+    g_clip_x0 = x0; g_clip_y0 = y0; g_clip_x1 = x1; g_clip_y1 = y1;
+    g_clip_on = 1;
+}
+void gfx_clear_clip(void) { g_clip_on = 0; }
+int gfx_clip_enabled(void) { return g_clip_on; }
 
 /* ---- queries ---- */
 
@@ -157,16 +177,19 @@ int gfx_height(void) { return g_h; }
 
 void gfx_put_pixel(int x, int y, UINT32 c) {
     if (!g_fb || x < 0 || y < 0 || x >= g_w || y >= g_h) return;
+    if (g_clip_on && (x < g_clip_x0 || y < g_clip_y0 || x >= g_clip_x1 || y >= g_clip_y1)) return;
     g_fb[(UINTN)y * g_stride + (UINTN)x] = c;
 }
 
 UINT32 gfx_get_pixel(int x, int y) {
     if (!g_fb || x < 0 || y < 0 || x >= g_w || y >= g_h) return 0;
+    if (g_clip_on && (x < g_clip_x0 || y < g_clip_y0 || x >= g_clip_x1 || y >= g_clip_y1)) return 0;
     return g_fb[(UINTN)y * g_stride + (UINTN)x];
 }
 
 void gfx_blend_pixel(int x, int y, UINT32 c, int a) {
     if (!g_fb || x < 0 || y < 0 || x >= g_w || y >= g_h || a <= 0) return;
+    if (g_clip_on && (x < g_clip_x0 || y < g_clip_y0 || x >= g_clip_x1 || y >= g_clip_y1)) return;
     if (a >= 255) { gfx_put_pixel(x, y, c); return; }
 
     UINT32 base = g_fb[(UINTN)y * g_stride + (UINTN)x];
@@ -194,6 +217,12 @@ void gfx_fill_rect(int x, int y, int w, int h, UINT32 c) {
     if (y0 < 0) y0 = 0;
     if (x1 > g_w) x1 = g_w;
     if (y1 > g_h) y1 = g_h;
+    if (g_clip_on) {
+        if (x0 < g_clip_x0) x0 = g_clip_x0;
+        if (y0 < g_clip_y0) y0 = g_clip_y0;
+        if (x1 > g_clip_x1) x1 = g_clip_x1;
+        if (y1 > g_clip_y1) y1 = g_clip_y1;
+    }
 
     for (int yy = y0; yy < y1; yy++) {
         UINT32 *row = g_fb + (UINTN)yy * g_stride;

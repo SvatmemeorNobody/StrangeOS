@@ -3,6 +3,7 @@
 #include "../mem/heap.h"
 #include "../hw/port.h"
 #include "../lib/console/fbcon.h"
+#include "../sched/thread.h"
 
  
 #define PCI_ADDR 0xCF8
@@ -120,7 +121,7 @@ UINT64 net_tsc_hz(void) {
 #define TCTL_EN    (1u << 1)
 #define TCTL_PSP   (1u << 3)
 
-#define RX_DESC_COUNT 32
+#define RX_DESC_COUNT 128
 #define TX_DESC_COUNT 32
 #define PKT_BUF_SIZE  2048
 #define ETH_MIN_FRAME 60
@@ -366,6 +367,7 @@ static int arp_resolve(UINT32 ip, UINT8 out_mac[6], int timeout_ms) {
     UINT64 deadline = net_tsc() + MS_TO_TSC(timeout_ms);
     static UINT8 rx[PKT_BUF_SIZE];
     while (net_tsc() < deadline) {
+        thread_yield(); /* cooperative: let the UI run while we poll for packets */
         int n = e1000_recv(rx, sizeof(rx));
         if (n < (int)(sizeof(EthHeader) + sizeof(ArpPacket))) continue;
         EthHeader *re = (EthHeader *)rx;
@@ -455,6 +457,7 @@ int net_ping(UINT32 ip, int timeout_ms, int *rtt_ms) {
     static UINT8 rx[PKT_BUF_SIZE];
     UINT64 deadline = net_tsc() + MS_TO_TSC(timeout_ms);
     while (net_tsc() < deadline) {
+        thread_yield(); /* cooperative: let the UI run while we poll for packets */
         int n = e1000_recv(rx, sizeof(rx));
         if (n < (int)(sizeof(EthHeader) + 20 + 8)) continue;
         EthHeader *re = (EthHeader *)rx;
@@ -509,6 +512,7 @@ int net_udp_recv(UINT16 port, UINT8 *out, int out_max, int timeout_ms) {
     UINT64 deadline = net_tsc() + MS_TO_TSC(timeout_ms);
     static UINT8 rx[PKT_BUF_SIZE];
     while (net_tsc() < deadline) {
+        thread_yield(); /* cooperative: let the UI run while we poll for packets */
         int n = e1000_recv(rx, sizeof(rx));
         if (n < (int)(sizeof(EthHeader) + 20 + 8)) continue;
         EthHeader *re = (EthHeader *)rx;
@@ -572,6 +576,7 @@ static int dns_query(const char *name, UINT32 dns_ip, UINT8 *resp, int resp_max)
 
         UINT64 deadline = net_tsc() + MS_TO_TSC(200);
         while (net_tsc() < deadline) {
+            thread_yield(); /* cooperative: let the UI run while we poll */
             int n = e1000_recv(rx, sizeof(rx));
             if (n < (int)(sizeof(EthHeader) + 20 + 8)) continue;
             EthHeader *re = (EthHeader *)rx;
@@ -602,12 +607,45 @@ static int dns_query(const char *name, UINT32 dns_ip, UINT8 *resp, int resp_max)
     return -1;
 }
 
+/* Small DNS cache: a page fetches many resources from the same few hosts,
+ * and a fresh query per resource is both slow and flaky (a lost reply under
+ * RX-ring pressure fails the whole fetch). Cached for the boot. */
+#define DNS_CACHE_MAX 12
+static struct { char host[64]; UINT32 ip; } g_dns_cache[DNS_CACHE_MAX];
+static int g_dns_cache_n = 0;
+
+static int dns_cache_get(const char *host, UINT32 *out) {
+    for (int i = 0; i < g_dns_cache_n; i++) {
+        const char *a = g_dns_cache[i].host, *b = host;
+        while (*a && *b && *a == *b) { a++; b++; }
+        if (*a == 0 && *b == 0) { *out = g_dns_cache[i].ip; return 1; }
+    }
+    return 0;
+}
+static void dns_cache_put(const char *host, UINT32 ip) {
+    if (g_dns_cache_n >= DNS_CACHE_MAX) return;
+    int i = 0;
+    while (host[i] && i < 63) { g_dns_cache[g_dns_cache_n].host[i] = host[i]; i++; }
+    g_dns_cache[g_dns_cache_n].host[i] = 0;
+    g_dns_cache[g_dns_cache_n].ip = ip;
+    g_dns_cache_n++;
+}
+
 int net_dns(const char *host, UINT32 *out_ip) {
     if (!g_ready) return -1;
+    if (dns_cache_get(host, out_ip)) return 0;
     if (gw_mac_ensure() != 0) return -2;
 
     static UINT8 resp[512];
-    int n = dns_query(host, g_dns_ip, resp, sizeof(resp));
+    int n = 0;
+    /* Retry: a UDP reply can be lost while the RX ring is still draining a
+     * previous TCP stream. Three attempts with a short backoff. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        n = dns_query(host, g_dns_ip, resp, sizeof(resp));
+        if (n >= 12 && (resp[3] & 0x0F) == 0) break;
+        UINT64 dl = net_tsc() + MS_TO_TSC(150);
+        while (net_tsc() < dl) thread_yield();
+    }
     if (n < 12) return -3;
     if (resp[3] & 0x0F) return -4;
     int an = (resp[6] << 8) | resp[7];
@@ -633,6 +671,7 @@ int net_dns(const char *host, UINT32 *out_ip) {
                     | ((UINT32)resp[i+1] << 8)
                     | ((UINT32)resp[i+2] << 16)
                     | ((UINT32)resp[i+3] << 24);
+            dns_cache_put(host, *out_ip);
             return 0;
         }
         i += rdlen;
@@ -769,9 +808,10 @@ int net_tcp_connect(UINT32 ip, UINT16 port) {
 
     UINT32 frames_seen = 0, frames_ip = 0, frames_tcp = 0, frames_matched = 0;
 
-    UINT64 deadline = net_tsc() + MS_TO_TSC(3000);
+    UINT64 deadline = net_tsc() + MS_TO_TSC(1500);
     static UINT8 rx[PKT_BUF_SIZE];
     while (net_tsc() < deadline) {
+        thread_yield(); /* cooperative: let the UI run while we poll for packets */
         int n = e1000_recv(rx, sizeof(rx));
         if (n < (int)(sizeof(EthHeader) + 20 + 20)) continue;
         frames_seen++;
@@ -818,6 +858,7 @@ int net_tcp_send(int s, const void *data, int len) {
         UINT64 deadline = net_tsc() + MS_TO_TSC(500);
         static UINT8 rx[PKT_BUF_SIZE];
         while (net_tsc() < deadline) {
+            thread_yield(); /* cooperative: let the UI run while we poll */
             int n = e1000_recv(rx, sizeof(rx));
             if (n < (int)(sizeof(EthHeader) + 20 + 20)) continue;
             EthHeader *re = (EthHeader *)rx;
@@ -854,6 +895,7 @@ int net_tcp_recv(int s, void *buf, int max, int timeout_ms) {
     static UINT8 rx[PKT_BUF_SIZE];
     UINT64 deadline = net_tsc() + MS_TO_TSC(timeout_ms);
     while (net_tsc() < deadline) {
+        thread_yield(); /* cooperative: let the UI run while we poll for packets */
         int n = e1000_recv(rx, sizeof(rx));
         if (n < (int)(sizeof(EthHeader) + 20 + 20)) continue;
         EthHeader *re = (EthHeader *)rx;

@@ -255,6 +255,7 @@ EFI_STATUS kernel_main(EFI_SYSTEM_TABLE *st, EFI_HANDLE ih) {
 
      
     cpu_fpu_init();
+    cpu_syscall_init();
 
     ps2_init();
 
@@ -922,6 +923,8 @@ klog_group("DISK");
     extern void usb_init(void);
     extern int  usb_ready(void);
     usb_init();
+    extern void x11_init(void);
+    x11_init();
 
     /* ---- network ---- */
     if (net_init() == 0) {

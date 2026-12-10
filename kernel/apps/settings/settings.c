@@ -11,8 +11,15 @@
 #include "../../hw/ata.h"
 #include "../../lib/rtc/rtc.h"
 #include "../../lib/version.h"
+#include "../app.h"
+#include "../../net/net.h"
+#include "../../mem/heap.h"
+#include "../../sched/thread.h"
+#include "../../fs/fat32.h"
 
-enum { TAB_PERSONALIZE = 0, TAB_SYSTEM, TAB_ABOUT, TAB_N };
+extern Fat32 *g_root_fs;
+
+enum { TAB_PERSONALIZE = 0, TAB_SYSTEM, TAB_LEMU, TAB_ABOUT, TAB_N };
 
 #define SC_UP    0x01
 #define SC_DOWN  0x02
@@ -26,15 +33,30 @@ enum { TAB_PERSONALIZE = 0, TAB_SYSTEM, TAB_ABOUT, TAB_N };
 
 #define SYS_ROWS 4
 
-static const char *g_tab_name[TAB_N] = { "Personalization", "System", "About" };
+static const char *g_tab_name[TAB_N] = { "Personalization", "System", "LEmu", "About" };
 
 typedef struct {
     int tab;
     int sel_theme;
     int sel_row;
+    int ox, oy;
     Rect tab_hit[TAB_N];
     Rect toggle_hit[SYS_ROWS];
     Rect theme_hit[16];
+    Rect lemu_btn_dl;
+    Rect lemu_btn_full;
+    Rect lemu_btn_sandbox;
+    Rect lemu_btn_off;
+    volatile int lemu_busy;
+    volatile int lemu_done;
+    volatile int lemu_ok;
+    volatile int lemu_fail;
+    char lemu_status[128];
+    char lemu_detail[128];
+    int  pw_mode;        /* 1 = entering password to disable LEmu sandbox */
+    char pw[32];
+    int  pw_len;
+    char pw_msg[64];
 } SettingsState;
 
 static int g_want_tab = SETTINGS_TAB_PERSONALIZE;
@@ -169,6 +191,7 @@ static void draw_about(const Theme *T, int x, int y, int w, int h) {
     draw_info_row(T, ix, iy, iw, "Theme", theme_current()->name); iy += 22;
 
     draw_info_row(T, ix, iy, iw, "Kernel apps", sysconf_allow_kernel_apps() ? "Allowed (ring 0 opt-in)" : "Off (sandboxed)"); iy += 22;
+    draw_info_row(T, ix, iy, iw, "LEmu mode", sysconf_lemu_mode()==LEMU_MODE_FULL?"FULL (/LAYERS/LEMU)":sysconf_lemu_mode()==LEMU_MODE_SANDBOX?"Sandbox (/LAYERS/LEMU)":"Off (password-gated)"); iy += 22;
 
     n = 0;
     cat(b, &n, sizeof(b), "StrangeOS ");
@@ -181,9 +204,68 @@ static void draw_about(const Theme *T, int x, int y, int w, int h) {
     (void)pad;
 }
 
+typedef struct { const char *url_name; const char *dst_dir; const char *dst_name; const char *label; } LemuDlItem;
+static const LemuDlItem g_lemu_items[] = {
+    {"ld-musl-x86_64.so.1",  "lib",   "ld-musl-x86_64.so.1", "musl loader"},
+    {"ld-linux-x86-64.so.2", "lib64", "ld-linux-x86-64.so.2", "glibc ld-linux"},
+    {"libc.so.6",            "lib64", "libc.so.6",            "glibc libc"},
+    {"libm.so.6",            "lib64", "libm.so.6",            "glibc libm"},
+    {"libdl.so.2",           "lib64", "libdl.so.2",           "glibc libdl"},
+    {"libpthread.so.0",      "lib64", "libpthread.so.0",      "glibc libpthread"},
+    {"librt.so.1",           "lib64", "librt.so.1",           "glibc librt"},
+};
+#define N_LEMU_ITEMS (sizeof(g_lemu_items)/sizeof(g_lemu_items[0]))
+
+static void lemu_set_status(SettingsState *s, const char *a){ int i=0; if(!a)a=""; while(a[i]&&i<127){s->lemu_status[i]=a[i];i++;} s->lemu_status[i]=0; }
+static void lemu_set_detail(SettingsState *s, const char *a){ int i=0; if(!a)a=""; while(a[i]&&i<127){s->lemu_detail[i]=a[i];i++;} s->lemu_detail[i]=0; }
+static void s_copy2(char *d, const char *s, int n){ int i=0; if(!s)s=""; while(s[i]&&i<n-1){d[i]=s[i];i++;} d[i]=0; }
+static void s_cat2(char *d, const char *s, int n){ int i=0; while(d[i])i++; int j=0; if(!s)return; while(s[j]&&i+j<n-1){d[i+j]=s[j];j++;} d[i+j]=0; }
+static UINT32 lemu_ensure_dir(UINT32 parent, const char *name){
+    if (!g_root_fs) return 0;
+    UINT32 c = fat32_lookup(g_root_fs, parent, name);
+    if (c) return c;
+    if (fat32_mkdir(g_root_fs, parent, name) != 0) return 0;
+    return fat32_lookup(g_root_fs, parent, name);
+}
+static void lemu_download_thread(void *arg){
+    SettingsState *st = (SettingsState*)arg;
+    st->lemu_busy = 1; st->lemu_done = 0; st->lemu_ok = 0; st->lemu_fail = 0;
+    lemu_set_status(st, "Checking internet...");
+    lemu_set_detail(st, "ONLY when internet is available. Download once.");
+    if (!net_ready()) { lemu_set_status(st, "No internet / network not ready."); lemu_set_detail(st, "Connect network, then try again."); st->lemu_busy=0; st->lemu_done=1; return; }
+    if (!g_root_fs) { lemu_set_status(st, "No filesystem."); st->lemu_busy=0; st->lemu_done=1; return; }
+    UINT32 layers = lemu_ensure_dir(g_root_fs->root_cluster, "LAYERS");
+    UINT32 lemu = layers ? lemu_ensure_dir(layers, "LEMU") : 0;
+    UINT32 lib = lemu ? lemu_ensure_dir(lemu, "lib") : 0;
+    UINT32 lib64 = lemu ? lemu_ensure_dir(lemu, "lib64") : 0;
+    if (!lib || !lib64) { lemu_set_status(st, "Failed to create /LAYERS/LEMU dirs."); st->lemu_busy=0; st->lemu_done=1; return; }
+    for (UINTN i=0;i<N_LEMU_ITEMS;i++){
+        char url[256]; s_copy2(url, "https://raw.githubusercontent.com/SvatmemeorNobody/StrangeOS/main/layers/pull/runtime/", sizeof(url)); s_cat2(url, g_lemu_items[i].url_name, sizeof(url));
+        char msg[128]; s_copy2(msg, "Downloading ", sizeof(msg)); s_cat2(msg, g_lemu_items[i].label, sizeof(msg)); s_cat2(msg, "...", sizeof(msg));
+        lemu_set_status(st, msg); lemu_set_detail(st, url);
+        int cap = 3*1024*1024;
+        char *buf = (char*)kmalloc((UINTN)cap);
+        if (!buf) { st->lemu_fail++; lemu_set_detail(st, "Out of memory"); continue; }
+        int got = 0;
+        int rc = http_get(url, buf, cap, &got);
+        if (rc != 0 || got <= 0) { kfree(buf); st->lemu_fail++; lemu_set_status(st, "Download failed (no internet / missing file)."); lemu_set_detail(st, g_lemu_items[i].url_name); continue; }
+        UINT32 dir = (g_lemu_items[i].dst_dir[0]=='l' && g_lemu_items[i].dst_dir[3]=='6') ? lib64 : lib;
+        if (g_lemu_items[i].dst_dir[0]=='l' && g_lemu_items[i].dst_dir[1]=='i' && g_lemu_items[i].dst_dir[2]=='b' && g_lemu_items[i].dst_dir[3]==0) dir = lib;
+        int wrc = fat32_write_file(g_root_fs, dir, g_lemu_items[i].dst_name, buf, (UINT32)got);
+        kfree(buf);
+        if (wrc != 0) { st->lemu_fail++; lemu_set_status(st, "Write failed."); lemu_set_detail(st, g_lemu_items[i].dst_name); }
+        else { st->lemu_ok++; char okm[128]; s_copy2(okm, "Saved ", sizeof(okm)); s_cat2(okm, g_lemu_items[i].dst_name, sizeof(okm)); lemu_set_detail(st, okm); }
+    }
+    if (st->lemu_fail == 0) lemu_set_status(st, "Done. Dynamic libraries installed to /LAYERS/LEMU.");
+    else lemu_set_status(st, "Finished with some failures.");
+    st->lemu_busy = 0; st->lemu_done = 1;
+}
+static void lemu_start_download(SettingsState *st){ if(st->lemu_busy) return; thread_create("lemu-dl", lemu_download_thread, st); }
+
 static void settings_draw(Window *w, int cx, int cy, int cw, int ch) {
     const Theme *T = theme_current();
     SettingsState *st = (SettingsState *)w->state;
+    st->ox = cx; st->oy = cy;
 
     gfx_fill_rect(cx, cy, cw, ch, T->win_bg);
 
@@ -305,10 +387,73 @@ static void settings_draw(Window *w, int cx, int cy, int cw, int ch) {
             y += 60;
         }
 
+        draw_section_title(T, content_x, y, "LEmu");
+        y += 18;
+        gfx_draw_string("LEmu settings moved to the LEmu tab.", content_x, y, T->win_text_dim);
+        y += 24;
+
         gfx_draw_string("Click a row or use Up/Down + Enter/Space.", content_x, cy + ch - 20, T->win_text_dim);
 
+    } else if (st->tab == TAB_LEMU) {
+        draw_section_title(T, content_x, y, "LEmu / Layers");
+        y += 20;
+        gfx_fill_rounded_rect(content_x, y, content_w, 92, 10, T->tile_bg);
+        int mode = sysconf_lemu_mode();
+        const char *mname = (mode==LEMU_MODE_FULL)?"FULL":(mode==LEMU_MODE_SANDBOX)?"SANDBOX":"OFF";
+        gfx_draw_string("Mode", content_x+14, y+12, T->win_text_dim);
+        gfx_draw_string(mname, content_x+120, y+12, T->win_text);
+        gfx_draw_string("Layer path", content_x+14, y+32, T->win_text_dim);
+        gfx_draw_string("/LAYERS/LEMU", content_x+120, y+32, T->win_text);
+        gfx_draw_string("Status", content_x+14, y+52, T->win_text_dim);
+        gfx_draw_string(st->lemu_status[0]?st->lemu_status:"Ready.", content_x+120, y+52, st->lemu_busy?T->accent:T->win_text);
+        gfx_draw_string(st->lemu_detail, content_x+120, y+70, T->win_text_dim);
+        y += 104;
+
+        /* mode buttons */
+        st->lemu_btn_full = (Rect){content_x, y, 120, 30, 0};
+        st->lemu_btn_sandbox = (Rect){content_x+130, y, 120, 30, 0};
+        st->lemu_btn_off = (Rect){content_x+260, y, 120, 30, 0};
+        gfx_fill_rounded_rect(st->lemu_btn_full.x, st->lemu_btn_full.y, st->lemu_btn_full.w, st->lemu_btn_full.h, 8, (mode==LEMU_MODE_FULL)?T->accent:T->tile_bg);
+        gfx_draw_string("FULL", st->lemu_btn_full.x+40, st->lemu_btn_full.y+9, (mode==LEMU_MODE_FULL)?T->panel_bg:T->win_text);
+        gfx_fill_rounded_rect(st->lemu_btn_sandbox.x, st->lemu_btn_sandbox.y, st->lemu_btn_sandbox.w, st->lemu_btn_sandbox.h, 8, (mode==LEMU_MODE_SANDBOX)?T->accent:T->tile_bg);
+        gfx_draw_string("SANDBOX", st->lemu_btn_sandbox.x+28, st->lemu_btn_sandbox.y+9, (mode==LEMU_MODE_SANDBOX)?T->panel_bg:T->win_text);
+        gfx_fill_rounded_rect(st->lemu_btn_off.x, st->lemu_btn_off.y, st->lemu_btn_off.w, st->lemu_btn_off.h, 8, (mode==LEMU_MODE_OFF)?T->accent:T->tile_bg);
+        gfx_draw_string("OFF", st->lemu_btn_off.x+46, st->lemu_btn_off.y+9, (mode==LEMU_MODE_OFF)?T->panel_bg:T->win_text);
+        y += 42;
+
+        /* download */
+        draw_section_title(T, content_x, y, "Dynamic libraries");
+        y += 18;
+        gfx_draw_string("Download once from GitHub repo (only when internet is available).", content_x, y, T->win_text_dim);
+        y += 20;
+        st->lemu_btn_dl = (Rect){content_x, y, 260, 34, 0};
+        gfx_fill_rounded_rect(st->lemu_btn_dl.x, st->lemu_btn_dl.y, st->lemu_btn_dl.w, st->lemu_btn_dl.h, 8, st->lemu_busy?T->win_border:T->accent);
+        gfx_draw_string("Download Dynamic Libraries", st->lemu_btn_dl.x+18, st->lemu_btn_dl.y+10, st->lemu_busy?T->win_text_dim:T->panel_bg);
+        y += 46;
+        gfx_draw_string("Files saved to /LAYERS/LEMU and kept on disk:", content_x, y, T->win_text_dim);
+        y += 18;
+        for (UINTN i=0;i<N_LEMU_ITEMS;i++){
+            char line[160]; int n=0; const char *p="- "; while(*p) line[n++]=*p++; p=g_lemu_items[i].dst_dir; while(*p&&n<150) line[n++]=*p++; line[n++]='/'; p=g_lemu_items[i].dst_name; while(*p&&n<158) line[n++]=*p++; line[n]=0;
+            gfx_draw_string(line, content_x+8, y, T->win_text);
+            y += 14;
+            if (y > cy + ch - 24) break;
+        }
     } else {
         draw_about(T, content_x, y, content_w, ch - (y - cy) - 20);
+    }
+
+    if (st->pw_mode) {
+        int bx = cx + cw/2 - 180;
+        int by = cy + ch/2 - 60;
+        gfx_fill_rounded_rect(bx, by, 360, 120, 10, T->tile_bg);
+        gfx_draw_rect(bx, by, 360, 120, T->accent);
+        gfx_draw_string("Disable LEmu (OFF)", bx + 16, by + 14, T->win_text);
+        gfx_draw_string("Enter password (Enter=confirm, ESC=cancel):", bx + 16, by + 34, T->win_text_dim);
+        char mask[40]; int m=0; for(int i=0;i<st->pw_len && m<36;i++) mask[m++]='*'; mask[m]=0;
+        gfx_fill_rounded_rect(bx + 16, by + 56, 328, 24, 4, T->panel_bg);
+        gfx_draw_rect(bx + 16, by + 56, 328, 24, T->win_border);
+        gfx_draw_string(mask, bx + 22, by + 62, T->win_text);
+        if (st->pw_msg[0]) gfx_draw_string(st->pw_msg, bx + 16, by + 90, T->accent);
     }
 }
 
@@ -320,16 +465,31 @@ static void apply_theme_choice(int idx) {
     sysconf_set("theme", th->name);
 }
 
-static void toggle_sys_row(int row) {
+static void toggle_sys_row(SettingsState *st, int row) {
     if (row == 0) sysconf_set_int(SYSCONF_ALLOW_KERNEL_APPS, !sysconf_allow_kernel_apps());
     else if (row == 1) sysconf_set_int(SYSCONF_SHOW_VERSION, !sysconf_show_version());
     else if (row == 2) sysconf_set_int("show_8_3_aliases", !sysconf_get_int("show_8_3_aliases", 0));
     else if (row == 3) sysconf_set_int("show_seconds", !sysconf_get_int("show_seconds", 0));
+    (void)st;
 }
 
 static int settings_key(Window *w, EFI_INPUT_KEY *key) {
     SettingsState *st = (SettingsState *)w->state;
     if (!st) return 0;
+
+    if (st->pw_mode) {
+        if (KEY_IS_ESC(key) || key->ScanCode == SC_ESC) { st->pw_mode = 0; st->pw_len = 0; st->pw[0]=0; return 1; }
+        if (key->UnicodeChar == '\r') {
+            st->pw[st->pw_len] = 0;
+            if (sysconf_lemu_set_sandbox(0, st->pw) == 0) { st->pw_mode = 0; st->pw_len = 0; st->pw[0]=0; st->pw_msg[0]=0; }
+            else { const char *m="Wrong/empty password"; int i=0; while(m[i]&&i<63){st->pw_msg[i]=m[i];i++;} st->pw_msg[i]=0; st->pw_len=0; st->pw[0]=0; }
+            return 1;
+        }
+        if (key->UnicodeChar == '\b') { if (st->pw_len>0) { st->pw_len--; st->pw[st->pw_len]=0; } return 1; }
+        char c = (char)key->UnicodeChar;
+        if (c >= 32 && c < 127 && st->pw_len < 31) { st->pw[st->pw_len++]=c; st->pw[st->pw_len]=0; return 1; }
+        return 1;
+    }
 
     if (KEY_IS_ESC(key) || key->ScanCode == SC_ESC) { wm_close(w); return 1; }
 
@@ -353,7 +513,7 @@ static int settings_key(Window *w, EFI_INPUT_KEY *key) {
     } else if (st->tab == TAB_SYSTEM) {
         if (key->ScanCode == SC_UP && st->sel_row > 0) { st->sel_row--; return 1; }
         if (key->ScanCode == SC_DOWN && st->sel_row < SYS_ROWS - 1) { st->sel_row++; return 1; }
-        if (key->UnicodeChar == '\r' || key->UnicodeChar == ' ') { toggle_sys_row(st->sel_row); return 1; }
+        if (key->UnicodeChar == '\r' || key->UnicodeChar == ' ') { toggle_sys_row(st, st->sel_row); return 1; }
     }
     return 0;
 }
@@ -362,6 +522,7 @@ static void settings_mouse(Window *w, int mx, int my, int kind) {
     if (kind != WM_MOUSE_PRESS) return;
     SettingsState *st = (SettingsState *)w->state;
     if (!st) return;
+    mx += st->ox; my += st->oy;
 
     for (int i = 0; i < TAB_N; i++) {
         if (rect_hit(st->tab_hit[i], mx, my)) {
@@ -381,12 +542,23 @@ static void settings_mouse(Window *w, int mx, int my, int kind) {
             return;
         }
     } else if (st->tab == TAB_SYSTEM) {
+        if (st->pw_mode) return;
         for (int i = 0; i < SYS_ROWS; i++) {
             if (!rect_hit(st->toggle_hit[i], mx, my)) continue;
             st->sel_row = i;
-            toggle_sys_row(i);
+            toggle_sys_row(st, i);
             return;
         }
+    } else if (st->tab == TAB_LEMU) {
+        if (st->pw_mode) return;
+        if (rect_hit(st->lemu_btn_full, mx, my)) { sysconf_lemu_set_mode(LEMU_MODE_FULL, 0); return; }
+        if (rect_hit(st->lemu_btn_sandbox, mx, my)) { sysconf_lemu_set_mode(LEMU_MODE_SANDBOX, 0); return; }
+        if (rect_hit(st->lemu_btn_off, mx, my)) {
+            st->pw_mode = 1; st->pw_len = 0; st->pw[0]=0; st->pw_msg[0]=0;
+            if (!sysconf_lemu_has_password()) { const char *m="Set new password to disable LEmu"; int i=0; while(m[i]&&i<63){st->pw_msg[i]=m[i];i++;} st->pw_msg[i]=0; }
+            return;
+        }
+        if (rect_hit(st->lemu_btn_dl, mx, my)) { lemu_start_download(st); return; }
     }
 }
 
@@ -401,6 +573,10 @@ static void settings_open(Window *w) {
     for (int i = 0; i < count; i++) {
         if (theme_at(i) == theme_current()) { st->sel_theme = i; break; }
     }
+    st->pw_mode = 0; st->pw_len = 0; st->pw[0]=0; st->pw_msg[0]=0;
+    st->lemu_busy=0; st->lemu_done=0; st->lemu_ok=0; st->lemu_fail=0;
+    st->lemu_status[0]=0; st->lemu_detail[0]=0;
+    st->lemu_btn_dl=(Rect){0,0,0,0,0}; st->lemu_btn_full=(Rect){0,0,0,0,0}; st->lemu_btn_sandbox=(Rect){0,0,0,0,0}; st->lemu_btn_off=(Rect){0,0,0,0,0};
     for (int i = 0; i < TAB_N; i++) st->tab_hit[i] = (Rect){0,0,0,0,0};
     for (int i = 0; i < SYS_ROWS; i++) st->toggle_hit[i] = (Rect){0,0,0,0,0};
     for (int i = 0; i < 16; i++) st->theme_hit[i] = (Rect){0,0,0,0,0};

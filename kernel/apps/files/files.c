@@ -213,10 +213,18 @@ static void f_run_self(FilesState *st, const char *path) {
     f_set(st, "ran");
 }
 
+static void f_run_elf(FilesState *st, const char *path) {
+    extern int lemu_run(const char *path);
+    int rc = lemu_run(path);
+    if (rc != 0) { f_set(st, "LEmu could not run this ELF"); return; }
+    f_set(st, "ran in LEmu");
+}
+
 static void f_open_path(FilesState *st, const char *path) {
     const char *e = f_ext(path);
 
     if (ext_is(e, "self"))  { f_run_self(st, path);  return; }
+    if (ext_is(e, "elf"))   { f_run_elf(st, path);   return; }
     if (ext_is(e, "html"))  {
         const App *a = app_find("Mysti");
         if (!a) { f_set(st, "Mysti is not registered"); return; }

@@ -1514,117 +1514,290 @@ static int cmd_asm(int argc, char **argv) {
 }
 
  
-typedef struct { const char *name; int (*fn)(int, char **); } SsCmd;
+static int cmd_lemu(int argc, char **argv) {
+    if (argc < 2) {
+        emit("usage: lemu <file.elf> [args...]");
+        emit("  FULL (default): Linux FS emulated inside /LAYERS/LEMU");
+        emit("  example: lemu busybox echo hello");
+        return 0;
+    }
+    extern int lemu_run_args(const char *path, int argc, const char **argv);
+    const char *path = argv[1];
+    char buf[128];
+    if (sysconf_lemu_sandbox() && path[0] != '/') {
+        int i=0; const char *pre="/LAYERS/LEMU/"; while(pre[i] && i<127){buf[i]=pre[i];i++;}
+        int j=0; while(path[j] && i<127){buf[i++]=path[j++];} buf[i]=0;
+        path = buf;
+    }
+    /* pass argv[1..] as the program argv */
+    const char *pargv[16]; int pargc = 0;
+    for (int i=1;i<argc && pargc<16;i++) pargv[pargc++] = argv[i];
+    int rc = lemu_run_args(path, pargc, pargv);
+    if (rc != 0) {
+        emit("lemu: failed");
+        int m = sysconf_lemu_mode();
+        if (m == LEMU_MODE_FULL) emit("LEmu FULL: place ELF in /LAYERS/LEMU or pass absolute Linux path.");
+        else if (m == LEMU_MODE_SANDBOX) emit("Sandbox ON: use /LAYERS/LEMU/TEST.ELF");
+        else emit("LEmu OFF: check path/ELF format; protected folders blocked.");
+    }
+    return 0;
+}
+
+static int cmd_wemu(int argc, char **argv) {
+    if (argc < 2) {
+        emit("usage: wemu <file.exe> [args...]");
+        emit("  basic Windows PE (x86-64) support: console, heap, process APIs");
+        return 0;
+    }
+    extern int wemu_run_args(const char *path, int argc, const char **argv);
+    const char *pargv[16]; int pargc = 0;
+    for (int i = 1; i < argc && pargc < 16; i++) pargv[pargc++] = argv[i];
+    int rc = wemu_run_args(argv[1], pargc, pargv);
+    if (rc != 0) emit("wemu: failed (PE32+ x86-64 EXE expected)");
+    return 0;
+}
+
+static int cmd_layers(int argc, char **argv) {
+    if (argc > 1 && argv[1][0]=='o' && argv[1][1]=='p') { /* open */
+        extern const App app_layermgr;
+        wm_create(&app_layermgr);
+        emit("Layer Manager opened.");
+        return 0;
+    }
+    if (argc > 1 && argv[1][0]=='c' && argv[1][1]=='r') { /* create */
+        if (!g_root_fs) { emit("no fs"); return 0; }
+        UINT32 layers = fat32_lookup(g_root_fs, g_root_fs->root_cluster, "LAYERS");
+        if (!layers) fat32_mkdir(g_root_fs, g_root_fs->root_cluster, "LAYERS");
+        if (argc > 2) {
+            UINT32 l2 = fat32_lookup(g_root_fs, g_root_fs->root_cluster, "LAYERS");
+            if (l2 && !fat32_lookup(g_root_fs, l2, argv[2]))
+                fat32_mkdir(g_root_fs, l2, argv[2]);
+            emit("layer created/ensured:"); emit(argv[2]);
+        } else emit("/LAYERS ensured.");
+        return 0;
+    }
+    emit("Layers (LEmu general, sandboxed by default):");
+    emit(sysconf_lemu_sandbox() ? "  sandbox: ON  root=/LAYERS/LEMU" : "  sandbox: OFF root=/ (protected folders blocked)");
+    emit("  StrangeOS Native  /              ready");
+    /* scan known */
+    const char *names[] = {"LEMU","UBUNTU","DEBIAN","ALPINE",0};
+    for (int i=0; names[i]; i++) {
+        UINT32 layers = g_root_fs ? fat32_lookup(g_root_fs, g_root_fs->root_cluster, "LAYERS") : 0;
+        UINT32 c = (layers && g_root_fs) ? fat32_lookup(g_root_fs, layers, names[i]) : 0;
+        char line[96]; int n=0;
+        const char *pfx="  "; while(*pfx) line[n++]=*pfx++;
+        const char *nm=names[i]; while(*nm) line[n++]=*nm++;
+        while(n<20) line[n++]=' ';
+        const char *path=(i==0)?"/LAYERS/LEMU":(i==1)?"/LAYERS/UBUNTU":(i==2)?"/LAYERS/DEBIAN":"/LAYERS/ALPINE";
+        while(*path) line[n++]=*path++;
+        while(n<40) line[n++]=' ';
+        const char *st=c?"ready":"missing"; while(*st) line[n++]=*st++;
+        line[n]=0; emit(line);
+    }
+    emit("usage: layers | layers open | layers create [name]");
+    return 0;
+}
+
+#define SS_ALIAS_MAX 32
+#define SS_ALIAS_NAME 32
+#define SS_ALIAS_VAL  160
+static char g_alias_name[SS_ALIAS_MAX][SS_ALIAS_NAME];
+static char g_alias_val[SS_ALIAS_MAX][SS_ALIAS_VAL];
+static int g_alias_n = 0;
+
+static int alias_find(const char *name){
+    for(int i=0;i<g_alias_n;i++) if(str_eq(g_alias_name[i], name)) return i;
+    return -1;
+}
+static void alias_set(const char *name, const char *val){
+    if(!name||!*name||!val) return;
+    int idx = alias_find(name);
+    if(idx < 0){
+        if(g_alias_n >= SS_ALIAS_MAX) return;
+        idx = g_alias_n++;
+    }
+    int i=0; while(name[i] && i<SS_ALIAS_NAME-1){g_alias_name[idx][i]=name[i];i++;} g_alias_name[idx][i]=0;
+    i=0; while(val[i] && i<SS_ALIAS_VAL-1){g_alias_val[idx][i]=val[i];i++;} g_alias_val[idx][i]=0;
+}
+static void alias_unset(const char *name){
+    int idx = alias_find(name); if(idx<0) return;
+    for(int i=idx+1;i<g_alias_n;i++){
+        for(int j=0;j<SS_ALIAS_NAME;j++) g_alias_name[i-1][j]=g_alias_name[i][j];
+        for(int j=0;j<SS_ALIAS_VAL;j++) g_alias_val[i-1][j]=g_alias_val[i][j];
+    }
+    g_alias_n--;
+}
+static const char *alias_get(const char *name){ int i=alias_find(name); return i>=0?g_alias_val[i]:0; }
+
+static int cmd_alias(int argc, char **argv){
+    if(argc < 2){
+        if(g_alias_n==0){ emit("(no aliases)"); return 0; }
+        for(int i=0;i<g_alias_n;i++){ char line[220]; int n=0; const char *a=g_alias_name[i]; const char *v=g_alias_val[i];
+            while(*a && n<200) line[n++]=*a++; line[n++]='='; line[n++]='\''; while(*v && n<215) line[n++]=*v++; line[n++]='\''; line[n]=0; emit(line); }
+        return 0;
+    }
+    /* alias name=value */
+    for(int i=1;i<argc;i++){
+        const char *eq=0; for(const char *p=argv[i];*p;p++) if(*p=='='){eq=p;break;}
+        if(!eq){ const char *v=alias_get(argv[i]); if(v){ char line[220]; int n=0; while(argv[i][n]&&n<60){line[n]=argv[i][n];n++;} line[n++]='='; line[n++]='\''; while(*v&&n<215) line[n++]=*v++; line[n++]='\''; line[n]=0; emit(line);} else { emit("alias: not found"); } continue; }
+        char name[32]; int n=0; for(const char *p=argv[i]; p<eq && n<31; p++) name[n++]=*p; name[n]=0;
+        alias_set(name, eq+1);
+    }
+    return 0;
+}
+static int cmd_unalias(int argc, char **argv){
+    if(argc < 2){ emit("usage: unalias <name>"); return 1; }
+    for(int i=1;i<argc;i++) alias_unset(argv[i]);
+    return 0;
+}
+
+typedef struct { const char *name; int (*fn)(int, char **); const char *help; } SsCmd;
 
 static const SsCmd g_cmd_table[] = {
-    {"help",       cmd_help},
-    {"asm",        cmd_asm},
-    {"clear",      cmd_clear},
-    {"echoecho",   cmd_echoecho},
-    {"uname",      cmd_uname},
-    {"now",        cmd_now},
-    {"whoami",     cmd_whoami},
-    {"vanish",     cmd_vanish},
-    {"reboot",     cmd_reboot},
-    {"shutdown",   cmd_shutdown},
-    {"poweroff",   cmd_poweroff},
-    {"slumber",    cmd_slumber},
-    {"theme",      cmd_theme},
+    {"help", cmd_help, "  help [cmd] - show command help. Example: help peek"},
+    {"alias", cmd_alias, "  alias [name=value] - list or set aliases"},
+    {"unalias", cmd_unalias, "  unalias <name> - remove alias"},
+    {"layers", cmd_layers, "  layers | layers open | layers create [name] - manage LEmu/layers"},
+    {"lemu", cmd_lemu, "  lemu <file.elf> - run ELF in LEmu FULL (Linux FS emulated in /LAYERS/LEMU)"},
+    {"wemu", cmd_wemu, "  wemu <file.exe> - run a Windows PE executable (basic Win32 API)"},
+    {"asm", cmd_asm, "  asm <input.s> [output.bin] - assemble with asm.self"},
+    {"clear", cmd_clear, "  clear - clear screen"},
+    {"echoecho", cmd_echoecho, 0},
+    {"uname", cmd_uname, "  uname - system info"},
+    {"now", cmd_now, 0},
+    {"whoami", cmd_whoami, 0},
+    {"vanish", cmd_vanish, 0},
+    {"reboot", cmd_reboot, "  reboot - reboot system"},
+    {"shutdown", cmd_shutdown, "  shutdown - power off"},
+    {"poweroff", cmd_poweroff, 0},
+    {"slumber", cmd_slumber, 0},
+    {"theme", cmd_theme, "  theme [name] - show/set theme"},
 
-    {"upper",      cmd_upper},
-    {"lower",      cmd_lower},
-    {"trim",       cmd_trim},
-    {"count",      cmd_count},
-    {"measure",    cmd_measure},
-    {"join",       cmd_join},
-    {"weave",      cmd_weave},
-    {"fragment",   cmd_fragment},
-    {"shuffle",    cmd_shuffle},
-    {"replace",    cmd_replace},
-    {"split",      cmd_split},
-    {"sort",       cmd_sort},
-    {"unique",     cmd_unique},
-    {"grep",       cmd_grep},
-    {"sever",      cmd_sever},
+    {"upper", cmd_upper, 0},
+    {"lower", cmd_lower, 0},
+    {"trim", cmd_trim, 0},
+    {"count", cmd_count, 0},
+    {"measure", cmd_measure, 0},
+    {"join", cmd_join, 0},
+    {"weave", cmd_weave, 0},
+    {"fragment", cmd_fragment, 0},
+    {"shuffle", cmd_shuffle, 0},
+    {"replace", cmd_replace, 0},
+    {"split", cmd_split, 0},
+    {"sort", cmd_sort, 0},
+    {"unique", cmd_unique, 0},
+    {"grep", cmd_grep, 0},
+    {"sever", cmd_sever, 0},
 
-    {"eq",         cmd_eq},
-    {"neq",        cmd_neq},
-    {"gt",         cmd_gt},
-    {"lt",         cmd_lt},
-    {"calc",       cmd_calc},
-    {"abs",        cmd_abs},
-    {"factorial",  cmd_factorial},
-    {"sqrt",       cmd_sqrt},
-    {"prime",      cmd_prime},
-    {"fib",        cmd_fib},
-    {"dice",       cmd_dice},
-    {"chaos",      cmd_chaos},
-    {"log",        cmd_log},
-    {"exp",        cmd_exp},
+    {"eq", cmd_eq, 0},
+    {"neq", cmd_neq, 0},
+    {"gt", cmd_gt, 0},
+    {"lt", cmd_lt, 0},
+    {"calc", cmd_calc, 0},
+    {"abs", cmd_abs, 0},
+    {"factorial", cmd_factorial, 0},
+    {"sqrt", cmd_sqrt, 0},
+    {"prime", cmd_prime, 0},
+    {"fib", cmd_fib, 0},
+    {"dice", cmd_dice, 0},
+    {"chaos", cmd_chaos, 0},
+    {"log", cmd_log, 0},
+    {"exp", cmd_exp, 0},
 
-    {"encrypt",    cmd_encrypt},
-    {"decrypt",    cmd_decrypt},
-    {"randomstr",  cmd_randomstr},
-    {"hash",       cmd_hash},
+    {"encrypt", cmd_encrypt, 0},
+    {"decrypt", cmd_decrypt, 0},
+    {"randomstr", cmd_randomstr, 0},
+    {"hash", cmd_hash, 0},
 
-    {"fate",       cmd_fate},
-    {"echoes",     cmd_echoes},
-    {"spiral",     cmd_spiral},
+    {"fate", cmd_fate, 0},
+    {"echoes", cmd_echoes, 0},
+    {"spiral", cmd_spiral, 0},
 
-    {"peek",       cmd_peek},
-    {"enter",      cmd_enter},
-    {"here",       cmd_here},
-    {"size",       cmd_size},
-    {"type",       cmd_type},
-    {"probe",      cmd_probe},
-    {"scry",       cmd_scry},
-    {"exists",     cmd_exists},
-    {"absorb",     cmd_absorb},
-    {"glimpse",    cmd_glimpse},
-    {"tallylines", cmd_tallylines},
-    {"hunt",       cmd_hunt},
+    {"peek", cmd_peek, "  peek [path] - list files in a directory"},
+    {"enter", cmd_enter, "  enter <dir> - change directory"},
+    {"here", cmd_here, "  here - print current directory"},
+    {"size", cmd_size, "  size <file> - show file size"},
+    {"type", cmd_type, "  type <file> - print file contents"},
+    {"probe", cmd_probe, 0},
+    {"scry", cmd_scry, 0},
+    {"exists", cmd_exists, 0},
+    {"absorb", cmd_absorb, 0},
+    {"glimpse", cmd_glimpse, 0},
+    {"tallylines", cmd_tallylines, 0},
+    {"hunt", cmd_hunt, 0},
 
-    {"summon",     cmd_summon},
-    {"banish",     cmd_banish},
-    {"snatch",     cmd_snatch},
-    {"morph",      cmd_morph},
-    {"rename",     cmd_rename},
-    {"append",     cmd_append},
-    {"edit",       cmd_edit},
-    {"sigil",      cmd_sigil},
-    {"warden",     cmd_warden},
-    {"link",       cmd_link},
+    {"summon", cmd_summon, "  summon <file> [text...] - create/write file; summon dir <name>"},
+    {"banish", cmd_banish, "  banish <file> - delete file"},
+    {"snatch", cmd_snatch, 0},
+    {"morph", cmd_morph, 0},
+    {"rename", cmd_rename, 0},
+    {"append", cmd_append, 0},
+    {"edit", cmd_edit, 0},
+    {"sigil", cmd_sigil, 0},
+    {"warden", cmd_warden, 0},
+    {"link", cmd_link, 0},
 
-    {"procession", cmd_procession},
-    {"barrier",    cmd_barrier},
-    {"memory",     cmd_memory},
-    {"env",        cmd_env},
-    {"which",      cmd_which},
-    {"kill",       cmd_kill},
+    {"procession", cmd_procession, 0},
+    {"barrier", cmd_barrier, 0},
+    {"memory", cmd_memory, 0},
+    {"env", cmd_env, 0},
+    {"which", cmd_which, 0},
+    {"kill", cmd_kill, 0},
 
-    {"listen",     cmd_listen},
-    {"arise",      cmd_arise},
-    {"banish-user",cmd_banish_user},
-    {"passwd",     cmd_passwd},
-    {"grant",      cmd_grant},
-    {"seal",       cmd_seal},
-    {"unseal",     cmd_unseal},
-    {"login",      cmd_login},
-    {"logout",     cmd_logout},
-    {"kinship",    cmd_kinship},
-    {"puzzle",     cmd_puzzle},
+    {"listen", cmd_listen, 0},
+    {"arise", cmd_arise, 0},
+    {"banish-user", cmd_banish_user, 0},
+    {"passwd", cmd_passwd, 0},
+    {"grant", cmd_grant, 0},
+    {"seal", cmd_seal, 0},
+    {"unseal", cmd_unseal, 0},
+    {"login", cmd_login, 0},
+    {"logout", cmd_logout, 0},
+    {"kinship", cmd_kinship, 0},
+    {"puzzle", cmd_puzzle, 0},
 
-    {"ifconfig",   cmd_ifconfig},
-    {"ping",       cmd_ping},
-    {"dns",        cmd_dns},
-    {"fetch",      cmd_fetch},
-    {"tcp", cmd_tcp},
-    {"vote", cmd_vote},
+    {"ifconfig", cmd_ifconfig, 0},
+    {"ping", cmd_ping, 0},
+    {"dns", cmd_dns, 0},
+    {"fetch", cmd_fetch, 0},
+    {"tcp", cmd_tcp, 0},
+    {"vote", cmd_vote, 0},
 
-    {"exec", cmd_exec},
+    {"exec", cmd_exec, 0},
 };
 
 #define CMD_COUNT (sizeof(g_cmd_table) / sizeof(g_cmd_table[0]))
+
+static int find_cmd(const char *name) {
+    for (unsigned i = 0; i < CMD_COUNT; i++)
+        if (str_eq(g_cmd_table[i].name, name)) return (int)i;
+    return -1;
+}
+
+int ss_complete(const char *prefix, char *out, int outmax){
+    if(!out||outmax<=0) return 0; out[0]=0; if(!prefix) prefix="";
+    int plen = str_len(prefix);
+    /* commands */
+    for(unsigned i=0;i<CMD_COUNT;i++){
+        int ok=1; for(int j=0;j<plen;j++){ if(g_cmd_table[i].name[j]!=prefix[j]){ok=0;break;} }
+        if(ok && g_cmd_table[i].name[plen]){ int k=0; while(g_cmd_table[i].name[k] && k<outmax-1){out[k]=g_cmd_table[i].name[k];k++;} out[k]=0; return 1; }
+    }
+    /* aliases */
+    for(int i=0;i<g_alias_n;i++){
+        int ok=1; for(int j=0;j<plen;j++){ if(g_alias_name[i][j]!=prefix[j]){ok=0;break;} }
+        if(ok && g_alias_name[i][plen]){ int k=0; while(g_alias_name[i][k] && k<outmax-1){out[k]=g_alias_name[i][k];k++;} out[k]=0; return 1; }
+    }
+    return 0;
+}
+int ss_match_count(const char *prefix){
+    int plen=str_len(prefix), n=0;
+    for(unsigned i=0;i<CMD_COUNT;i++){ int ok=1; for(int j=0;j<plen;j++){ if(g_cmd_table[i].name[j]!=prefix[j]){ok=0;break;} } if(ok) n++; }
+    for(int i=0;i<g_alias_n;i++){ int ok=1; for(int j=0;j<plen;j++){ if(g_alias_name[i][j]!=prefix[j]){ok=0;break;} } if(ok) n++; }
+    return n;
+}
+const char *ss_cmd_name(int idx){ if(idx<0 || idx >= (int)CMD_COUNT) return 0; return g_cmd_table[idx].name; }
+int ss_cmd_count(void){ return (int)CMD_COUNT; }
+
 
  
 void ss_init(SsOutFn out) {
@@ -1638,11 +1811,7 @@ void ss_init(SsOutFn out) {
     g_pipe_buf[0] = 0;
 }
 
-static int find_cmd(const char *name) {
-    for (unsigned i = 0; i < CMD_COUNT; i++)
-        if (str_eq(g_cmd_table[i].name, name)) return (int)i;
-    return -1;
-}
+static int find_cmd(const char *name);
 
  
 static int find_top_redirect(const char *s, int *out_append) {
@@ -1669,6 +1838,22 @@ void ss_run_command(const char *raw) {
     while (*line == ' ' || *line == '\t') line++;
     if (*line == 0) return;
     if (line[0] == '?' && line[1] == '?') return;
+
+    /* alias expansion (single level) */
+    char alias_buf[512];
+    {
+        char first[64]; int fi=0; const char *p=line;
+        while(*p && *p!=' ' && *p!='	' && fi<63) first[fi++]=*p++;
+        first[fi]=0;
+        const char *av = alias_get(first);
+        if (av && av[0]) {
+            int ai=0;
+            while(av[ai] && ai<500){ alias_buf[ai]=av[ai]; ai++; }
+            while(*p && ai<510) alias_buf[ai++]=*p++;
+            alias_buf[ai]=0;
+            line = alias_buf;
+        }
+    }
 
     /* Redirect */
     int is_append = 0;
@@ -1811,20 +1996,22 @@ void ss_run_command(const char *raw) {
 }
 
 static int cmd_help(int argc, char **argv) {
-    (void)argc; (void)argv;
-    emit("StrangeShell v0.2");
-    emit("  files:  peek enter here size type probe scry exists hunt");
-    emit("          absorb glimpse tallylines summon banish snatch");
-    emit("          morph rename append");
-    emit("  string: echoecho upper lower trim count measure join");
-    emit("          weave fragment shuffle replace split sort unique grep sever");
+    if (argc > 1 && argv[1]) {
+        int idx = find_cmd(argv[1]);
+        if (idx < 0) { emit("unknown command. try: help"); return 0; }
+        const char *h = g_cmd_table[idx].help;
+        emit(g_cmd_table[idx].name);
+        if (h && h[0]) emit(h);
+        else emit("  (no detailed help yet)");
+        return 0;
+    }
+    emit("StrangeShell - help <cmd> for details");
+    emit("  files:  peek enter here size type probe scry exists hunt absorb glimpse");
+    emit("          tallylines summon banish snatch morph rename append cat ls cd pwd mkdir rm cp mv touch");
+    emit("  text:   echoecho upper lower trim count measure join weave fragment shuffle replace split sort unique grep sever");
     emit("  math:   calc abs factorial sqrt prime fib dice chaos log exp");
-    emit("  crypto: encrypt decrypt randomstr");
-    emit("  flow:   fate echoes");
-    emit("  system: uname now whoami theme slumber clear vanish reboot shutdown poweroff memory env procession");
-    emit("  net:    ifconfig ping <ip> dns <host> fetch <url>");
-    emit("  pipes:  cmd | cmd       cmd > file       cmd >> file");
-    emit("  vars:   !name = value    !var << cmd");
-    emit("  comment: ?? anything");
+    emit("  sys:    uname now whoami theme slumber clear vanish reboot shutdown poweroff memory env procession layers asm");
+    emit("  net:    ifconfig ping dns fetch");
+    emit("  flow:   fate echoes  |  pipes > >>  |  !var = value  |  ?? comment");
     return 0;
 }

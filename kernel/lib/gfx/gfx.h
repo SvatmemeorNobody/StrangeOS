@@ -35,6 +35,8 @@ void   gfx_blit(const UINT32 *src, int sx, int sy,
 
 /* ---- queries ---- */
 int    gfx_width(void);
+void   gfx_set_clip(int x, int y, int w, int h);
+void   gfx_clear_clip(void);
 int    gfx_height(void);
 
 /* ---- primitives ---- */

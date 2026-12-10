@@ -66,6 +66,8 @@ void isr_dispatch(CpuRegs *r) {
 
     int fatal = 1;
     if (r->vector == 1 || r->vector == 3) fatal = 0;
+    /* Prevent #DB trap-flag storms from locking the machine. */
+    if (r->vector == 1) r->rflags &= ~(UINT64)0x100;
 
      
     extern void fbcon_puts(const char *s);
@@ -115,6 +117,35 @@ void isr_dispatch(CpuRegs *r) {
     kernel_print((const CHAR16 *)L"  rsp: "); print_hex64(r->rsp);        kernel_print((const CHAR16 *)L"\r\n");
 
     if (fatal) {
+        extern volatile UINT64 g_self_user_rsp;
+        extern void self_user_kill(void);
+        extern void fbcon_puts(const char *s);
+        extern void kernel_stall(UINT64 us);
+        if (g_self_user_rsp != 0) {
+            extern void gfx_fill_rect(int x,int y,int w,int h,unsigned int c);
+            extern void gfx_draw_rect(int x,int y,int w,int h,unsigned int c);
+            extern void gfx_draw_string(const char *s,int x,int y,unsigned int c);
+            extern void gfx_draw_string_scaled(const char *s,int x,int y,int scale,unsigned int c);
+            extern void gfx_present(void);
+            extern int gfx_width(void);
+            extern int gfx_height(void);
+            int gw = gfx_width(), gh = gfx_height();
+            if (gw > 0 && gh > 0) {
+                int bw = 560, bh = 140;
+                int bx = (gw-bw)/2, by = (gh-bh)/2;
+                gfx_fill_rect(bx,by,bw,bh,0xFF1A1010u);
+                gfx_draw_rect(bx,by,bw,bh,0xFFCC3333u);
+                gfx_draw_rect(bx+1,by+1,bw-2,bh-2,0xFFCC3333u);
+                gfx_draw_string_scaled("STOPPING...", bx+24, by+20, 2, 0xFFFF5555u);
+                gfx_draw_string("Kernel fault caught. Resuming in 3 seconds...", bx+24, by+62, 0xFFFFFFFFu);
+                gfx_draw_string("Faulted program will be stopped, OS will continue.", bx+24, by+82, 0xFFCCCCCCu);
+                gfx_draw_string("You do not need to reboot.", bx+24, by+102, 0xFFAAAAAAu);
+                gfx_present();
+            }
+            fbcon_puts("\nSTOPPING... Kernel fault caught. Resuming in 3 seconds\n");
+            for (int i = 3; i > 0; i--) kernel_stall(1000000ULL);
+            self_user_kill(); /* does not return */
+        }
         kernel_print((const CHAR16 *)L"HALTED\r\n");
         for (;;) __asm__ __volatile__("cli; hlt");
     }
@@ -128,6 +159,31 @@ void cpu_test_page_fault(void)  {
 }
 
  
+static inline void wrmsr(UINT32 msr, UINT64 val) {
+    UINT32 lo = (UINT32)val, hi = (UINT32)(val >> 32);
+    __asm__ __volatile__("wrmsr" :: "c"(msr), "a"(lo), "d"(hi));
+}
+static inline UINT64 rdmsr64(UINT32 msr) {
+    UINT32 lo, hi;
+    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((UINT64)hi << 32) | lo;
+}
+
+extern void linux_syscall_entry(void);
+
+void cpu_syscall_init(void) {
+    /* Enable SYSCALL/SYSRET. LSTAR points at our linux_syscall_entry.
+     * STAR: [47:32]=kernel CS (0x08), [63:48]=user base (0x13) -- SYSRET not used. */
+    UINT64 efer = rdmsr64(0xC0000080);
+    efer |= 1; /* SCE */
+    wrmsr(0xC0000080, efer);
+    UINT64 star = ((UINT64)0x0013ULL << 48) | ((UINT64)0x0008ULL << 32);
+    wrmsr(0xC0000081, star);
+    wrmsr(0xC0000082, (UINT64)(UINTN)linux_syscall_entry);
+    wrmsr(0xC0000084, 0x300); /* SFMASK: clear TF,IF on syscall */
+    fbcon_puts("cpu: syscall/sysret enabled (LSTAR set)\n");
+}
+
 void cpu_fpu_init(void) {
     UINT64 cr0, cr4;
 

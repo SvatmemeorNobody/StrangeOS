@@ -14,6 +14,7 @@ typedef struct {
 
 void cpu_init(void);
 void cpu_fpu_init(void);
+void cpu_syscall_init(void);
 void cpu_enable_irq0(void);
 void cpu_test_breakpoint(void);
 void cpu_test_undefined(void);

@@ -198,7 +198,8 @@ self_call:
     mov  [rcx+8],  r8             ; CS   (ring 3, RPL 3)
     mov  qword [rcx+16], 0x202    ; RFLAGS: IF on (the timer must keep running
                                   ; while a .self is on the CPU), bit 1 always 1
-    mov  [rcx+24], rcx            ; RSP  (after iretq: the program's own top)
+    lea  r8, [rcx+40]
+    mov  [rcx+24], r8             ; RSP  after iretq: just above consumed frame
     mov  r8, [rel g_self_ss]
     mov  [rcx+32], r8             ; SS
 
@@ -241,6 +242,7 @@ self_returned:
     ; the whole epilogue run on an attacker- (or accident-) chosen stack, which
     ; is why the exit triple-faulted with nothing able to print.
     mov  rsp, [rel g_self_kern_rsp]
+    mov  qword [rel g_self_user_rsp], 0
     pop  r15
     pop  r14
     pop  r13
@@ -464,6 +466,102 @@ self_exc_common:
     add  rsp, 16                  ; drop vector + error_code
     iretq
 
+; ------------------------------------------------------------------
+; Linux SYSCALL entry (LSTAR). Reached from ring 3 via `syscall`.
+; CPU state on entry: RCX=user RIP, R11=user RFLAGS, RSP=user RSP,
+; CS=KCODE, SS=KDATA (from STAR). IF/TF cleared by SFMASK.
+; We swap to a kernel stack, call linux_syscall_dispatch, return via IRETQ.
+; ------------------------------------------------------------------
+global linux_syscall_entry
+extern linux_syscall_dispatch
+
+section .bss
+align 16
+g_linux_syscall_stack: resb 16384
+g_linux_syscall_stack_top:
+
+section .text
+linux_syscall_entry:
+    ; Save original regs in callee-saved scratch before touching anything.
+    mov [rel g_lsx_rax], rax
+    mov [rel g_lsx_rdi], rdi
+    mov [rel g_lsx_rsi], rsi
+    mov [rel g_lsx_rdx], rdx
+    mov [rel g_lsx_r10], r10
+    mov [rel g_lsx_r8],  r8
+    mov [rel g_lsx_r9],  r9
+    mov [rel g_lsx_rcx], rcx   ; user RIP
+    mov [rel g_lsx_r11], r11   ; user RFLAGS
+    mov [rel g_linux_syscall_user_rsp], rsp
+
+    lea rsp, [rel g_linux_syscall_stack_top]
+    and rsp, -16
+
+    ; Build iretq frame first (40 bytes) so C can make it killable.
+    sub rsp, 40
+    mov rax, [rel g_lsx_rcx]
+    mov [rsp+0], rax              ; RIP
+    mov qword [rsp+8], 0x1B       ; CS = UCODE|3
+    mov rax, [rel g_lsx_r11]
+    or rax, 0x200                 ; ensure IF on return
+    mov [rsp+16], rax             ; RFLAGS
+    mov rax, [rel g_linux_syscall_user_rsp]
+    mov [rsp+24], rax             ; user RSP
+    mov qword [rsp+32], 0x23      ; SS = UDATA|3
+    mov [rel g_linux_syscall_frame], rsp
+
+    ; LinuxSyscallArgs (10 qwords) + 32 shadow = 112
+    sub rsp, 112
+    mov rax, [rel g_lsx_rax]
+    mov [rsp+32], rax
+    mov rax, [rel g_lsx_rdi]
+    mov [rsp+40], rax
+    mov rax, [rel g_lsx_rsi]
+    mov [rsp+48], rax
+    mov rax, [rel g_lsx_rdx]
+    mov [rsp+56], rax
+    mov rax, [rel g_lsx_r10]
+    mov [rsp+64], rax
+    mov rax, [rel g_lsx_r8]
+    mov [rsp+72], rax
+    mov rax, [rel g_lsx_r9]
+    mov [rsp+80], rax
+    mov rax, [rel g_lsx_rcx]
+    mov [rsp+88], rax
+    mov rax, [rel g_lsx_r11]
+    mov [rsp+96], rax
+    mov rax, [rel g_linux_syscall_user_rsp]
+    mov [rsp+104], rax
+
+    lea rcx, [rsp+32]
+    call linux_syscall_dispatch
+
+    ; RAX = return value. Restore Linux-syscall-preserved regs (all except RAX,RCX,R11).
+    mov rdi, [rel g_lsx_rdi]
+    mov rsi, [rel g_lsx_rsi]
+    mov rdx, [rel g_lsx_rdx]
+    mov r10, [rel g_lsx_r10]
+    mov r8,  [rel g_lsx_r8]
+    mov r9,  [rel g_lsx_r9]
+    add rsp, 112
+    iretq
+
+section .data
+global g_linux_syscall_user_rsp
+global g_linux_syscall_frame
+g_linux_syscall_user_rsp: dq 0
+g_linux_syscall_frame: dq 0
+g_lsx_rax: dq 0
+g_lsx_rdi: dq 0
+g_lsx_rsi: dq 0
+g_lsx_rdx: dq 0
+g_lsx_r10: dq 0
+g_lsx_r8:  dq 0
+g_lsx_r9:  dq 0
+g_lsx_rcx: dq 0
+g_lsx_r11: dq 0
+
+section .text
 ; ---------- Stubs 0..31, mirroring isr.asm's push order ----------
 %macro SELF_NOERR 1
 global self_isr %+ %1

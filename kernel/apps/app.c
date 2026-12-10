@@ -5,6 +5,7 @@ extern const App app_mysti;   /* defined in apps/mysti/mysti.c */
 static const App *g_registry[] = {
     &app_strangeshell,
     &app_settings,
+    &app_lemumgr,
     &app_layermgr,
     &app_editor,
     &app_files,

@@ -76,6 +76,7 @@ int  self_run_mode(const char *path, int mode);
 
  
 int  self_run_privileged(const char *path);
+int  self_exec_loaded(UINT64 entry, UINT64 img_base, UINT64 img_limit, UINT64 stk_base, UINT64 stk_limit, int mode);
 
  
 UINT64 self_kill_trace(UINT32 stage);

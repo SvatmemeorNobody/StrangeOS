@@ -135,13 +135,63 @@ MHColor css_colour(const char *v, int n) {
 static int is_ws(char c) { return c==' '||c=='\t'||c=='\n'||c=='\r'; }
 
  
-static int css_px(const char *v, int n) {
-    int i = 0, num = 0, any = 0;
-    while (i < n && v[i] == ' ') i++;
-    while (i < n && v[i] >= '0' && v[i] <= '9') { num = num * 10 + (v[i] - '0'); i++; any = 1; }
+/* Parse a CSS length into pixels.
+ * Supports: px, em, rem, %, and unitless (treated as px).
+ * `base` is the font size in px used for em/% (root size for rem).
+ * Decimals handled by keeping a fixed-point fraction. Returns -1 on failure.
+ * Shared by stylesheet values and inline styles so both agree on a unit. */
+int css_len_px(const char *v, int n, int base) {
+    int i = 0;
+    while (i < n && is_ws(v[i])) i++;
+    int sign = 1;
+    if (i < n && (v[i] == '-' || v[i] == '+')) { if (v[i] == '-') sign = -1; i++; }
+    int whole = 0, frac = 0, fracdiv = 1, any = 0;
+    while (i < n && v[i] >= '0' && v[i] <= '9') { whole = whole*10 + (v[i]-'0'); i++; any = 1; }
+    if (i < n && v[i] == '.') {
+        i++;
+        while (i < n && v[i] >= '0' && v[i] <= '9') { frac = frac*10 + (v[i]-'0'); fracdiv *= 10; i++; any = 1; }
+    }
     if (!any) return -1;
-    while (i < n && (v[i] == ' ' || v[i] == 'p' || v[i] == 'x' || v[i] == 't')) i++;
-    return (i == n) ? num : -1;
+    while (i < n && is_ws(v[i])) i++;
+    int unit = 0; /* 0 px, 1 em, 2 rem, 3 % */
+    if (i < n) {
+        char c = v[i];
+        if (c == 'e' || c == 'E') {
+            if (i + 1 < n && (v[i+1]=='m'||v[i+1]=='M')) { unit = 1; i += 2; }
+            else return -1;
+        } else if (c == 'r' || c == 'R') {
+            if (i + 2 < n && (v[i+1]=='e'||v[i+1]=='E') && (v[i+2]=='m'||v[i+2]=='M')) { unit = 2; i += 3; }
+            else return -1;
+        } else if (c == '%') { unit = 3; i++; }
+        else if (c == 'p' || c == 'P') {
+            if (i + 1 < n && (v[i+1]=='x'||v[i+1]=='X')) i += 2; else return -1;
+        } else return -1;
+    }
+    while (i < n && is_ws(v[i])) i++;
+    if (i != n) return -1;
+
+    int scale = 1;
+    if (unit == 1) scale = base > 0 ? base : 16;
+    else if (unit == 2) scale = 16;              /* rem = root em */
+    /* unit == 3 (%) handled separately below */
+
+    long long num = (long long)whole * fracdiv + frac;
+    long long px;
+    if (unit == 3) {
+        /* percent of base: value% * base / 100 */
+        int b = base > 0 ? base : 16;
+        px = (num * b + fracdiv * 50) / (fracdiv * 100);
+    } else {
+        px = (num * scale + fracdiv / 2) / fracdiv;
+    }
+    px *= sign;
+    if (px > 100000) px = 100000;
+    if (px < -100000) px = -100000;
+    return (int)px;
+}
+
+static int css_px(const char *v, int n) {
+    return css_len_px(v, n, 16);
 }
 
  
@@ -223,14 +273,19 @@ static int css_match(const char *sel, const char *tagname, const char *cls) {
 static int css_box4(const char *v, int n, int out[4]) {
     int got = 0, seen[4] = {0,0,0,0};
     for (int i = 0; i < n && got < 4; ) {
-        while (i < n && v[i] == ' ') i++;
+        while (i < n && is_ws(v[i])) i++;
         if (i >= n) break;
-        int j = i, num = 0, any = 0;
-        while (j < n && v[j] >= '0' && v[j] <= '9') { num = num*10 + (v[j]-'0'); j++; any = 1; }
-        if (!any) return 0;
-        while (j < n && (v[j]==' ' || v[j]=='p' || v[j]=='x' || v[j]=='t')) j++;
-        if (j < n && v[j] != ' ') return 0;
-        if (num > 400) num = 400;
+        int j = i;
+        while (j < n && !is_ws(v[j])) j++;
+        int num;
+        if (j - i == 4 && v[i]=='a' && v[i+1]=='u' && v[i+2]=='t' && v[i+3]=='o')
+            num = 127;   /* auto margin marker */
+        else {
+            num = css_len_px(v + i, j - i, 16);
+            if (num < 0) return 0;
+            if (num > 400) num = 400;
+            if (num < -400) num = -400;
+        }
         seen[got++] = num;
         i = j;
     }
@@ -449,6 +504,45 @@ static void css_rule_block(const char *sel, int sl, const char *body, int bl) {
                         else if (css_str(val, vn, "dashed")) { iv = 1; is_num = 1; }
                         else if (css_str(val, vn, "dotted")) { iv = 2; is_num = 1; }
                         else if (css_str(val, vn, "double")) { iv = 3; is_num = 1; }
+                    } else if (name_is(r.name, "max-width") || name_is(r.name, "min-width") ||
+                               name_is(r.name, "min-height") || name_is(r.name, "max-height")) {
+                        int q = css_len_px(val, vn, 16);
+                        if (q >= 0 && q <= 4000) { iv = q; is_num = 1; }
+                    } else if (name_is(r.name, "flex-grow") || name_is(r.name, "flex-shrink")) {
+                        int q = css_len_px(val, vn, 1);
+                        if (q >= 0 && q <= 100) { iv = q; is_num = 1; }
+                    } else if (name_is(r.name, "flex-basis")) {
+                        if (css_str(val, vn, "auto")) { iv = 0; is_num = 1; }
+                        else { int q = css_len_px(val, vn, 16); if (q >= 0 && q <= 4000) { iv = q; is_num = 1; } }
+                    } else if (name_is(r.name, "grid-template-columns") || name_is(r.name, "grid-template-rows")) {
+                        /* count repeat() or 1fr tokens; cap at 12 */
+                        int cnt = 0;
+                        for (int z = 0; z < vn; z++) {
+                            if (val[z] == 'f' && z+1 < vn && val[z+1] == 'r') cnt++;
+                            else if (val[z] >= '0' && val[z] <= '9' && (z==0 || val[z-1]=='(' || val[z-1]==' ')) {
+                                if (z+2<vn && val[z+1]=='f' && val[z+2]=='r') { int nn = val[z]-'0'; if (nn>0) cnt += nn; else cnt++; z+=2; }
+                            }
+                        }
+                        if (cnt < 1) cnt = 1; if (cnt > 12) cnt = 12;
+                        iv = cnt; is_num = 1;
+                    } else if (name_is(r.name, "row-gap") || name_is(r.name, "column-gap")) {
+                        int q = css_len_px(val, vn, 16);
+                        if (q >= 0 && q <= 400) { iv = q; is_num = 1; }
+                    } else if (name_is(r.name, "opacity")) {
+                        /* 0..1 -> 0..100, or 0..100% */
+                        int ip = 0, idiv = 1, pct = 0, any = 0;
+                        for (int z = 0; z < vn && val[z] != '%'; z++) {
+                            if (val[z]>='0'&&val[z]<='9') { ip=ip*10+(val[z]-'0'); any=1; }
+                            else if (val[z]=='.' && !idiv) idiv=10;
+                            else if (val[z]>='0'&&val[z]<='9' && idiv) { ip=ip*10+(val[z]-'0'); idiv*=10; }
+                        }
+                        if (vn>0 && val[vn-1]=='%') pct=1;
+                        int o = pct ? ip : (any ? (idiv>1 ? ip*100/idiv : (ip<=1 ? ip*100 : ip)) : 100);
+                        if (o<0) o=0; if(o>100)o=100;
+                        iv=o; is_num=1;
+                    } else if (name_is(r.name, "box-sizing")) {
+                        if (css_str(val, vn, "border-box")) { iv=1; is_num=1; }
+                        else if (css_str(val, vn, "content-box")) { iv=0; is_num=1; }
                     } else if (name_is(r.name, "letter-spacing")) {
                         int q = css_px(val, vn);
                         if (q >= 0 && q <= 32) { iv = q; is_num = 1; }
@@ -472,15 +566,15 @@ static void css_rule_block(const char *sel, int sl, const char *body, int bl) {
                         MHColor bc = css_colour(val, vn);
                         if (bc) { r.v = bc; r.iv = 1; is_num = 1; }
                     } else if (name_is(r.name, "font-size")) {
-                         
-                        int q = 0, num = 0, any = 0;
-                        while (q < vn) {
-                            if (val[q] == 'p' && q + 1 < vn && (val[q+1]=='x'||val[q+1]=='t')) { q += 2; continue; }
-                            if (val[q] < '0' || val[q] > '9') break;
-                            num = num * 10 + (val[q] - '0'); q++; any = 1;
+                        /* named sizes first, then css_len (px/em/rem/%/unitless) */
+                        if (css_str(val, vn, "large") || css_str(val, vn, "medium")) { iv = 2; is_num = 1; }
+                        else if (css_str(val, vn, "small")) { iv = 1; is_num = 1; }
+                        else if (css_str(val, vn, "x-large") || css_str(val, vn, "larger")) { iv = 3; is_num = 1; }
+                        else if (css_str(val, vn, "smaller") || css_str(val, vn, "x-small")) { iv = 1; is_num = 1; }
+                        else {
+                            int q = css_len_px(val, vn, 16);
+                            if (q >= 0 && q <= 4000) { iv = q; is_num = 1; }
                         }
-                        while (q < vn && val[q] == ' ') q++;
-                        if (any && q == vn) { iv = num; is_num = 1; }
                     } else if (0) {
                          
                         if ((css_str(val, vn, "large") || css_str(val, vn, "medium"))) { iv = 2; is_num = 1; }
@@ -579,7 +673,10 @@ int css_parse(const char *css, int len) {
                 else if (css[j] == '}') depth--;
                 if (depth) j++;
             }
-            if (j > i + 1)
+            /* Skip @media/@supports/@keyframes/@font-face blocks (nested or special). */
+            int at = 0;
+            for (int k = sel_start; k < i; k++) { char c = css[k]; if (c==' '||c=='\t'||c=='\r'||c=='\n') continue; at = (c=='@'); break; }
+            if (!at && j > i + 1)
                 css_rule_block(css + sel_start, i - sel_start,
                                css + i + 1, j - i - 1);
             i = (j < len) ? j + 1 : len;

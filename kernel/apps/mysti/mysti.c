@@ -15,6 +15,8 @@
 #include "../../lib/clip/clip.h"
 #include "../../net/net.h"
 #include "../../cpu/pit.h"
+#include "../../sched/thread.h"
+#include "../../lib/img/img.h"
 #include "../../hw/kbd.h"             
 #include "../../lib/libc/string.h"
 #include "../../gui/wm.h"
@@ -32,7 +34,7 @@ typedef struct { short row; short x0, x1; short el; short off; } MystRun;
 
 #define MYSTI_TAB_MAX   8
 #define MYSTI_HIST_MAX 24
-#define MYSTI_URL_MAX  512
+#define MYSTI_URL_MAX  1024
 #define MYSTI_TILE_MAX  6       /* shortcuts on the new-tab page */
 #define MYSTI_SIDE_MAX 16       /* rows in the settings sidebar  */
 
@@ -170,7 +172,8 @@ typedef struct {
     int   dev_y;
     int   dev_rows;
     int   mx, my;            
-    Rect  r_devtab[2];       
+    Rect  r_devtab[3];
+    int   inspect_el;       /* element clicked for Inspect        */
 
      
     Rect  r_ntp;             
@@ -206,11 +209,16 @@ typedef struct {
 } MystiState;
 
  
-_Static_assert(sizeof(MystiState) <= 4096, "MystiState does not fit in Window.state");
+_Static_assert(sizeof(MystiState) <= 8192, "MystiState too big");
 
  
-_Static_assert(sizeof(MystiState) <= 4096,
-               "MystiState must fit in Window.state's kzalloc(4096)");
+_Static_assert(sizeof(MystiState) <= 8192,
+               "MystiState must fit in Window.state's kzalloc(8192)");
+static void mysti_console(MystiState *m, const char *s);
+
+#define MYSTI_CONSOLE_MAX 24
+static char g_console[MYSTI_CONSOLE_MAX][120];
+static int  g_console_n;
 
 #define MYSTI_PICK_MAX 256
 
@@ -262,6 +270,7 @@ typedef struct {
 
  
 static void mysti_msg(MystiState *m, const char *s);
+static void mysti_save_page(MystiState *m);
 
  
 
@@ -1229,22 +1238,24 @@ static void mysti_submit(MystiState *m) {
 
 static void mysti_layout(MystiState *m, int win_w) {
     int cell = FONT_W + 2;
-     
-    int y0 = m->title[0] ? 2 : 0;              /* the browser's own face */
+    int y0 = m->title[0] ? 2 : 0;
     int left = 12, right = 12;
     int cols = (win_w - left - right) / cell;
     if (cols < 12) cols = 12;
-     
     int content_w = win_w - left - right;
-
     int y = y0, col = 0;
     int in_pre = 0;
+    int anc_maxw[24]; for (int z=0; z<24; z++) anc_maxw[z] = 0;
 
     for (int i = 0; i < m->n; i++) {
-         
         if (m->anchor_go && i == m->anchor_el && m->anchor_row < 0)
             m->anchor_row = y;
         MhEl *e = &m->els[i];
+        {
+            int d = e->depth; if (d < 0) d = 0; if (d >= 24) d = 23;
+            if (e->maxw > 0) anc_maxw[d] = e->maxw;
+            for (int z = d+1; z < 24; z++) anc_maxw[z] = 0;
+        }
         if (e->tag == MH_TEXT) {
             int k = 0;
             int lead = (e->lh - 100) / 25;
@@ -1301,7 +1312,7 @@ static void mysti_layout(MystiState *m, int win_w) {
                 e->tag == MH_LI || e->tag == MH_BLOCKQUOTE) y++;
             continue;
         }
-        if (e->tag == MH_IMG) { if (col > 0) { y++; col = 0; } y++; continue; }
+        if (e->tag == MH_IMG) { if (col > 0) { y++; col = 0; } { int iw=e->width>0?e->width:160; int ih=e->height>0?e->height:80; int avail=win_w-left-right; if(avail>20 && iw>avail){ ih=ih*avail/iw; iw=avail; } int rows=(ih+cell-1)/cell; if(rows<1)rows=1; y+=rows; } continue; }
          
         if (e->tag == MH_CENTER) { if (col > 0) { y++; col = 0; } continue; }
          
@@ -1425,6 +1436,17 @@ static int mysti_load(MystiState *m, const char *path) {
 }
 
  
+static const char MYSTI_JS_SHIM[] =
+"if(typeof window=='undefined')window=this;"
+"if(!window.console)window.console={log:function(){},warn:function(){},error:function(){},info:function(){}};"
+"if(!window.navigator)window.navigator={userAgent:'StrangeOS Mysti/1.0',language:'en-US'};"
+"if(!window.matchMedia)window.matchMedia=function(){return {matches:false,addListener:function(){},removeListener:function(){}};};"
+"if(!window.requestAnimationFrame)window.requestAnimationFrame=function(cb){return 0;};"
+"if(!document.querySelectorAll)document.querySelectorAll=function(){return [];};"
+"if(!document.querySelector)document.querySelector=function(){return null;};"
+"if(!window.addEventListener)window.addEventListener=function(){};"
+"if(!document.addEventListener)document.addEventListener=function(){};";
+
 static void mysti_run_scripts(MystiState *m) {
     int ns = mh_script_count();
     if (ns == 0) return;
@@ -1457,6 +1479,9 @@ static void mysti_run_scripts(MystiState *m) {
             fbcon_dbg(" failed: ");
             fbcon_dbg(e ? e : "?");
             fbcon_dbg("\n");
+            { char cb[160]; int ci=0; const char *q="JS error: "; while(*q&&ci<140)cb[ci++]=*q++;
+              const char *ee=e?e:"?"; while(*ee&&ci<155)cb[ci++]=*ee++;
+              cb[ci]=0; mysti_console(m, cb); }
             continue;
         }
         if (ol > 0) {
@@ -1686,120 +1711,245 @@ static void mysti_ext_start(MystiState *m) {
 }
 
  
+/* ---- image cache / async image fetch ---- */
+#define MYSTI_IMG_MAX 12
+typedef struct { char url[MYSTI_URL_MAX]; uint32_t *px; int w,h; int used,failed; } MystiImgCache;
+static MystiImgCache g_mysti_imgs[MYSTI_IMG_MAX];
+static volatile int g_mysti_img_busy = 0;
+static volatile int g_mysti_img_done = 0;
+static char g_mysti_img_url[MYSTI_URL_MAX];
+static char *g_mysti_img_buf = 0;
+static int g_mysti_img_len = 0;
+static int g_mysti_img_rc = 0;
+static uint32_t *g_mysti_img_px = 0;
+static int g_mysti_img_w = 0, g_mysti_img_h = 0;
+
+static MystiImgCache *mysti_img_find(const char *url){
+    for(int i=0;i<MYSTI_IMG_MAX;i++) if(g_mysti_imgs[i].used && strcmp(g_mysti_imgs[i].url,url)==0) return &g_mysti_imgs[i];
+    return 0;
+}
+static MystiImgCache *mysti_img_alloc_slot(const char *url){
+    MystiImgCache *e=0;
+    for(int i=0;i<MYSTI_IMG_MAX;i++) if(!g_mysti_imgs[i].used){ e=&g_mysti_imgs[i]; break; }
+    if(!e) e=&g_mysti_imgs[0];
+    if(e->px){ kfree(e->px); e->px=0; }
+    memset(e,0,sizeof(*e));
+    int n=0; while(url[n] && n<MYSTI_URL_MAX-1){ e->url[n]=url[n]; n++; } e->url[n]=0;
+    e->used=1; return e;
+}
+static void mysti_img_thread(void *arg){
+    (void)arg;
+    char *buf=(char*)kzalloc(1024*1024);
+    int len=0, rc=-1; uint32_t *px=0; int w=0,h=0;
+    if(!buf){ g_mysti_img_rc=-99; g_mysti_img_done=1; g_mysti_img_busy=0; return; }
+    if (g_mysti_img_url[0]=='h'&&g_mysti_img_url[1]=='t'&&g_mysti_img_url[2]=='t'&&g_mysti_img_url[3]=='p'&&g_mysti_img_url[4]=='s'&&g_mysti_img_url[5]==':')
+        rc=https_get(g_mysti_img_url,buf,1024*1024,&len);
+    else
+        rc=http_get(g_mysti_img_url,buf,1024*1024,&len);
+    if(rc==0 && len>0){
+        Img im; if(img_decode(buf,len,&im)==0){ px=im.px; w=im.w; h=im.h; }
+        else rc=-2;
+    }
+    kfree(buf);
+    g_mysti_img_px=px; g_mysti_img_w=w; g_mysti_img_h=h; g_mysti_img_rc=rc; g_mysti_img_len=len;
+    g_mysti_img_done=1; g_mysti_img_busy=0;
+}
+static void mysti_img_pump(MystiState *m){
+    if(g_mysti_img_done){
+        g_mysti_img_done=0;
+        MystiImgCache *e=mysti_img_find(g_mysti_img_url);
+        if(!e) e=mysti_img_alloc_slot(g_mysti_img_url);
+        if(g_mysti_img_px && g_mysti_img_rc==0){ e->px=g_mysti_img_px; e->w=g_mysti_img_w; e->h=g_mysti_img_h; e->failed=0; }
+        else { e->failed=1; if(g_mysti_img_px) kfree(g_mysti_img_px); }
+        g_mysti_img_px=0;
+        if(m) m->dirty=1;
+    }
+    if(g_mysti_img_busy) return;
+    /* find first missing image */
+    if(!m || !m->els) return;
+    for(int i=0;i<m->n;i++){
+        MhEl *e=&m->els[i];
+        if(e->tag!=MH_IMG) continue;
+        if(!e->src[0]) continue;
+        char resolved[MYSTI_URL_MAX]; resolved[0]=0;
+        mysti_resolve(m, e->src, resolved, (int)sizeof(resolved));
+        if(!resolved[0]) continue;
+        if(!(resolved[0]=='h'&&resolved[1]=='t'&&resolved[2]=='t'&&resolved[3]=='p')) continue;
+        MystiImgCache *c=mysti_img_find(resolved);
+        if(c && (c->px || c->failed)) continue;
+        /* start fetch */
+        int n=0; while(resolved[n] && n<MYSTI_URL_MAX-1){ g_mysti_img_url[n]=resolved[n]; n++; } g_mysti_img_url[n]=0;
+        g_mysti_img_done=0; g_mysti_img_rc=0; g_mysti_img_px=0; g_mysti_img_w=g_mysti_img_h=0;
+        g_mysti_img_busy=1;
+        thread_create("mysti-img", mysti_img_thread, 0);
+        return;
+    }
+}
+
+/* Async page fetch: network I/O runs in a worker thread so the WM/UI never freezes. */
+static volatile int g_mysti_fetch_busy = 0;
+static volatile int g_mysti_fetch_done = 0;
+static volatile int g_mysti_fetch_rc = 0;
+static volatile int g_mysti_fetch_len = 0;
+static volatile UINTN g_mysti_fetch_cap = 0;
+static char g_mysti_fetch_url[MYSTI_URL_MAX];
+static char g_mysti_fetch_url_out[MYSTI_URL_MAX];
+static char *g_mysti_fetch_buf = 0;
+static MystiState *g_mysti_fetch_owner = 0;
+
+static void mysti_fetch_thread(void *arg) {
+    (void)arg;
+    char *buf = 0;
+    UINTN cap = g_mysti_fetch_cap;
+    if (cap == 0) cap = 256 * 1024;
+    int rc = -1;
+    int len = 0;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        buf = (char *)kzalloc(cap);
+        if (!buf) { rc = -99; len = 0; break; }
+        len = 0;
+        if (g_mysti_fetch_url[0]=='h' && g_mysti_fetch_url[1]=='t' && g_mysti_fetch_url[2]=='t' && g_mysti_fetch_url[3]=='p' && g_mysti_fetch_url[4]=='s' && g_mysti_fetch_url[5]==':')
+            rc = https_get(g_mysti_fetch_url, buf, (int)cap, &len);
+        else
+            rc = http_get(g_mysti_fetch_url, buf, (int)cap, &len);
+        /* transient network failures: retry after a short pause */
+        if (rc != 0 && rc != -99) {
+            kfree(buf); buf = 0;
+            thread_sleep_ms(150);
+            continue;
+        }
+        /* Fallback: if HTTPS fails, try HTTP. */
+        if (rc != 0 && g_mysti_fetch_url[0]=='h' && g_mysti_fetch_url[1]=='t' && g_mysti_fetch_url[2]=='t' && g_mysti_fetch_url[3]=='p' && g_mysti_fetch_url[4]=='s' && g_mysti_fetch_url[5]==':') {
+            char httpu[MYSTI_URL_MAX]; int hi=0;
+            httpu[hi++]='h'; httpu[hi++]='t'; httpu[hi++]='t'; httpu[hi++]='p'; httpu[hi++]=':';
+            const char *rest = g_mysti_fetch_url + 6;
+            while (*rest && hi < MYSTI_URL_MAX-1) httpu[hi++] = *rest++;
+            httpu[hi]=0;
+            len = 0;
+            rc = http_get(httpu, buf, (int)cap, &len);
+            if (rc == 0) {
+                int n=0; while(httpu[n] && n<MYSTI_URL_MAX-1){ g_mysti_fetch_url_out[n]=httpu[n]; n++; } g_mysti_fetch_url_out[n]=0;
+            }
+        }
+        if (rc == 0 && len > 0 && (UINTN)len >= cap - 2 && cap < 4 * 1024 * 1024) {
+            kfree(buf); buf = 0; cap *= 2; continue;
+        }
+        break;
+    }
+    g_mysti_fetch_buf = buf;
+    g_mysti_fetch_cap = cap;
+    g_mysti_fetch_rc = rc;
+    g_mysti_fetch_len = len;
+    g_mysti_fetch_done = 1;
+    g_mysti_fetch_busy = 0;
+}
+
 static void mysti_tick(Window *w) {
     MystiState *m = (MystiState *)w->state;
     if (!m) return;
+    mysti_img_pump(m);
 
-     
     if (m->url_edit) m->caret_on = (int)((pit_ticks() / 530) & 1);
 
-     
     if (m->js_ctx && mysti_js_has_timers(m->js_ctx)) {
         mysti_js_set_now(mysti_now_ms());
         mysti_js_page_key(m, -1);
     }
 
-    if (!m->loading) return;
-    m->loading = 0;
+    /* complete async fetch */
+    if (g_mysti_fetch_done && g_mysti_fetch_owner == m) {
+        g_mysti_fetch_done = 0;
+        int rc = g_mysti_fetch_rc;
+        int len = g_mysti_fetch_len;
+        char *buf = g_mysti_fetch_buf;
+        g_mysti_fetch_buf = 0;
+        if (m->ext_phase == 0) m->net_cap = g_mysti_fetch_cap;
+        /* if fallback changed URL, reflect it */
+        if (g_mysti_fetch_url_out[0]) {
+            int n=0; while(g_mysti_fetch_url_out[n] && n<MYSTI_URL_MAX-1){ m->pending[n]=g_mysti_fetch_url_out[n]; n++; } m->pending[n]=0;
+            g_mysti_fetch_url_out[0]=0;
+        }
 
-     
-    int len = 0;
-    int rc = 0;
-    char *buf = 0;
-    UINTN cap = (m->ext_phase == 0) ? m->net_cap : 512 * 1024;
-    if (cap == 0) cap = 256 * 1024;
-
-    if (m->ext_phase != 0) { fbcon_dbg("MYSTI: ext fetch start "); fbcon_dbg(m->pending); fbcon_dbg("\n"); }
-    for (int attempt = 0; attempt < 5; attempt++) {
-        buf = (char *)kzalloc(cap);
+        m->loading = 0;
+        if (!buf && rc != 0) { mysti_msg(m, "out of memory"); return; }
         if (!buf) { mysti_msg(m, "out of memory"); return; }
-        len = 0;
-        if (m->pending[6] == 's') rc = https_get(m->pending, buf, (int)cap, &len);
-        else                       rc = http_get (m->pending, buf, (int)cap, &len);
-        if (rc == 0 && len > 0 && (UINTN)len >= cap - 2 && cap < 4 * 1024 * 1024) {
-            kfree(buf);
-            buf = 0;
-            cap *= 2;
-            if (m->ext_phase == 0) m->net_cap = cap;
-            continue;
-        }
-        break;
-    }
-    if (!buf) { mysti_msg(m, "out of memory"); return; }
-    if (m->ext_phase == 0) m->net_cap = cap;
 
-    {
-        fbcon_dbg("MYSTI: fetch ");
-        fbcon_dbg(m->pending);
-        fbcon_dbg(" rc=");
-        {
-            char rb[16]; int rn = 0; int rv = rc;
-            int neg = 0;
-            if (rv < 0) { neg = 1; rv = -rv; }
-            if (!rv) rb[rn++] = '0';
-            while (rv) { rb[rn++] = (char)('0' + rv % 10); rv /= 10; }
-            if (neg) fbcon_dbg("-");
-            while (rn) fbcon_dbg_char_(rb[--rn]);
+        fbcon_dbg("MYSTI: fetch done rc="); {
+            char rb[16]; int rn=0, rv=rc, neg=0; if(rv<0){neg=1;rv=-rv;} if(!rv)rb[rn++]='0'; while(rv){rb[rn++]='0'+rv%10;rv/=10;} if(neg) fbcon_dbg("-"); while(rn) fbcon_dbg_char_(rb[--rn]);
         }
-        fbcon_dbg(" bytes=");
-        {
-            char nb[16]; int nn = 0; int vv = len;
-            if (vv < 0) vv = 0;
-            if (!vv) nb[nn++] = '0';
-            while (vv) { nb[nn++] = (char)('0' + vv % 10); vv /= 10; }
-            while (nn) fbcon_dbg_char_(nb[--nn]);
+        fbcon_dbg(" bytes="); {
+            char nb[16]; int nn=0, vv=len<0?0:len; if(!vv)nb[nn++]='0'; while(vv){nb[nn++]='0'+vv%10;vv/=10;} while(nn) fbcon_dbg_char_(nb[--nn]);
         }
         fbcon_dbg("\n");
-    }
 
-    if (m->ext_phase == 1) {
-        /* External stylesheet */
-        if (rc == 0 && len > 0) {
-            css_parse(buf, len);
+        if (m->ext_phase == 1) {
+            if (rc == 0 && len > 0) css_parse(buf, len);
+            kfree(buf);
+            m->ext_css_i++;
+            mysti_ext_start(m);
+            return;
         }
-        kfree(buf);
-        m->ext_css_i++;
-        mysti_ext_start(m);
-        return;
-    }
-    if (m->ext_phase == 2) {
-        /* External script */
-        if (rc == 0 && len > 0) {
-            static char gen[65536];
-            int ol = 0; const char *e = 0;
-            if (m->js_ctx) { mysti_js_ctx_destroy(m->js_ctx); m->js_ctx = 0; }
-            long long ms = mysti_now_ms();
-            mysti_js_set_clock(ms, (unsigned long long)ms * 6364136223846793005ULL + 1442695040888963407ULL);
-            mysti_js_set_host(&g_mysti_host, m);
-            mysti_js_set_log(mysti_js_log, m);
-            int jrc = mysti_js_run_n(buf, len, gen, (int)sizeof gen, &ol, &e, &m->js_ctx);
-            fbcon_dbg("MYSTI: ext script ");
-            if (jrc != 0) { fbcon_dbg("failed: "); fbcon_dbg(e ? e : "?"); }
-            else fbcon_dbg("ok");
-            fbcon_dbg("\n");
-            if (ol > 0) {
-                mh_svg_clear(); mh_grad_clear();
-                m->n = mh_parse(gen, m->els, MH_ELEM_MAX, m->title, (int)sizeof(m->title));
-                m->dirty = 1;
+        if (m->ext_phase == 2) {
+            if (rc == 0 && len > 0) {
+                static char gen[65536];
+                int ol = 0; const char *e = 0;
+                if (m->js_ctx) { mysti_js_ctx_destroy(m->js_ctx); m->js_ctx = 0; }
+                long long ms = mysti_now_ms();
+                mysti_js_set_clock(ms, (unsigned long long)ms * 6364136223846793005ULL + 1442695040888963407ULL);
+                mysti_js_set_host(&g_mysti_host, m);
+                mysti_js_set_log(mysti_js_log, m);
+                int jrc = mysti_js_run_n(buf, len, gen, (int)sizeof gen, &ol, &e, &m->js_ctx);
+                fbcon_dbg("MYSTI: ext script ");
+                if (jrc != 0) { fbcon_dbg("failed: "); fbcon_dbg(e ? e : "?"); }
+                else fbcon_dbg("ok");
+                fbcon_dbg("\n");
+                if (ol > 0) {
+                    mh_svg_clear(); mh_grad_clear();
+                    m->n = mh_parse(gen, m->els, MH_ELEM_MAX, m->title, (int)sizeof(m->title));
+                    m->dirty = 1;
+                }
             }
+            kfree(buf);
+            m->ext_js_i++;
+            mysti_ext_start(m);
+            return;
         }
-        kfree(buf);
-        m->ext_js_i++;
-        mysti_ext_start(m);
+
+        if (rc != 0 || len <= 0) {
+            kfree(buf);
+            if (rc == 0) { mysti_msg(m, "the server sent nothing"); }
+            else {
+                char msg[64]; int mi=0; const char *pfx="fetch failed ("; while(*pfx) msg[mi++]=*pfx++;
+                int rv=rc; if(rv<0){ msg[mi++]='-'; rv=-rv; } char tmp[16]; int ti=0; if(rv==0) tmp[ti++]='0'; while(rv>0){ tmp[ti++]=('0'+(rv%10)); rv/=10; }
+                while(ti--) msg[mi++]=tmp[ti]; msg[mi++]=')'; msg[mi]=0;
+                mysti_msg(m, msg);
+            }
+            return;
+        }
+
+        { int n = 0; while (m->pending[n] && n < ED_PATH_MAX - 1) { m->path[n] = m->pending[n]; n++; }
+          m->path[n] = 0; m->has_path = 1; }
+        mysti_adopt(m, buf, len);
+        mysti_msg(m, "loaded");
         return;
     }
 
-    if (rc != 0 || len <= 0) {
-        kfree(buf);
-        mysti_msg(m, rc == 0 ? "the server sent nothing" : "could not reach that address");
-        return;
-    }
+    if (!m->loading) return;
+    if (g_mysti_fetch_busy) return; /* already fetching */
 
-    { int n = 0; while (m->pending[n] && n < ED_PATH_MAX - 1) { m->path[n] = m->pending[n]; n++; }
-      m->path[n] = 0; m->has_path = 1; }
-
-    mysti_adopt(m, buf, len);
-    mysti_msg(m, "loaded");
+    /* start async fetch */
+    int n = 0; while (m->pending[n] && n < MYSTI_URL_MAX-1) { g_mysti_fetch_url[n]=m->pending[n]; n++; } g_mysti_fetch_url[n]=0;
+    g_mysti_fetch_url_out[0] = 0;
+    g_mysti_fetch_cap = (m->ext_phase == 0) ? m->net_cap : 512 * 1024;
+    if (g_mysti_fetch_cap == 0) g_mysti_fetch_cap = 256 * 1024;
+    g_mysti_fetch_owner = m;
+    g_mysti_fetch_done = 0;
+    g_mysti_fetch_rc = 0;
+    g_mysti_fetch_len = 0;
+    g_mysti_fetch_buf = 0;
+    g_mysti_fetch_busy = 1;
+    fbcon_dbg("MYSTI: fetch start "); fbcon_dbg(g_mysti_fetch_url); fbcon_dbg("\n");
+    thread_create("mysti-net", mysti_fetch_thread, 0);
 }
 
  
@@ -2154,10 +2304,13 @@ static int mysti_can_fwd(MystiState *m) {
 #define MY_MENU_SOURCE 6
 #define MY_MENU_TOP 7
 #define MY_MENU_SETTINGS 10
-#define MY_MENU_N    12            /* ROWS, separators included */
+#define MY_MENU_SAVE 11
+#define MY_MENU_INSPECT 12
+#define MY_MENU_N    15            /* ROWS, separators included */
 
-#define MY_MENU_NEWTAB_LNK 8       
+#define MY_MENU_NEWTAB_LNK 8
 #define MY_MENU_COPYADDR   9      /* link menu: copy the target               */
+#define MY_MENU_INSPECT_LNK 13
 
 typedef struct { const char *label, *hint; int id; } MyMenuRow;
 
@@ -2172,6 +2325,7 @@ static const MyMenuRow MENU_PAGE[MY_MENU_N] = {
     { "Close tab",       "Ctrl+W",    MY_MENU_CLOSETAB  },
     { 0,                 0,          MY_MENU_SEP       },
     { "Open a file...",  "Ctrl+O",    MY_MENU_OPEN      },
+    { "Save page...",    "Ctrl+S",    MY_MENU_SAVE      },
     { "View the source", "",          MY_MENU_SOURCE    },
     { 0,                 0,          MY_MENU_SEP       },
     { "Back to the top", "Home",      MY_MENU_TOP       },
@@ -3174,6 +3328,17 @@ static void mysti_side_run(MystiState *m, int row) {
  
 
  
+static void mysti_console(MystiState *m, const char *s) {
+    if (!m) return;
+    if (g_console_n >= MYSTI_CONSOLE_MAX) {
+        for (int i=1;i<MYSTI_CONSOLE_MAX;i++) memcpy(g_console[i-1], g_console[i], 120);
+        g_console_n = MYSTI_CONSOLE_MAX - 1;
+    }
+    int i=0; if(s) while(s[i] && i<119) { g_console[g_console_n][i]=s[i]; i++; }
+    g_console[g_console_n][i]=0;
+    g_console_n++;
+}
+
 static void my_cat(char *out, int *k, int max, const char *s) {
     while (*s && *k < max - 1) out[(*k)++] = *s++;
 }
@@ -3190,6 +3355,7 @@ static void my_num(char *out, int v) {
 
 static int mysti_dev_total(MystiState *m) {
     if (m->dev_tab == 1) return m->n + 1;          /* summary + one per element */
+    if (m->dev_tab == 2) return g_console_n + 3;  /* console lines + capability summary */
     int n = 2;                                     /* summary + the request     */
     const char *h = http_last_headers();
     if (h[0]) { n = 3; for (const char *p = h; *p; p++) if (*p == '\n') n++; }
@@ -3200,6 +3366,21 @@ static int mysti_dev_line(MystiState *m, int i, char *out, int max) {
     int  k = 0;
     char num[16];
     out[0] = 0;
+
+    if (m->dev_tab == 2) {
+        if (i == 0) { my_cat(out,&k,max,"Console - JS/CSS diagnostics"); out[k]=0; return 1; }
+        if (i == 1) {
+            my_cat(out,&k,max,"JS engine: ");
+            my_cat(out,&k,max, "active (partial ES5+)");
+            my_cat(out,&k,max,"   CSS rules ");
+            { char q[16]; my_num(q, css_rules()); my_cat(out,&k,max,q); }
+            out[k]=0; return 1;
+        }
+        if (i == 2) { my_cat(out,&k,max,"--- messages ---"); out[k]=0; return 1; }
+        int li = i - 3;
+        if (li < 0 || li >= g_console_n) return 0;
+        my_cat(out,&k,max,g_console[li]); out[k]=0; return 1;
+    }
 
     if (m->dev_tab == 1) {
         if (i == 0) {
@@ -3285,14 +3466,14 @@ static void my_clamp(char *s, int maxw) {
 static void mysti_dev_draw(MystiState *m, int cx, int cy, int cw, int ch) {
     int cell = FONT_W + 2;
     int strip = 20;
-    static const char *const TAB[2] = { "Network", "Elements" };
+    static const char *const TAB[3] = { "Network", "Elements", "Console" };
 
     gfx_fill_rect(cx, cy, cw, ch, RGB(30, 32, 38));
     gfx_fill_rect(cx, cy, cw, strip, RGB(46, 49, 58));
     gfx_fill_rect(cx, cy, cw, 1, RGB(74, 78, 92));
 
     int x = cx + 6;
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         int w  = gfx_string_width(TAB[i], 1) + 22;
         int on = (m->dev_tab == i);
         if (on) {
@@ -3459,8 +3640,13 @@ static void mysti_draw(Window *w, int cx, int cy, int cw, int ch) {
     int printed = 0;
     int hpad = 8;
     int in_bq = 0;
+    int dmaxw[24]; for (int z=0; z<24; z++) dmaxw[z] = 0;
      
     m->n_inp_rect = 0;
+    int center_depth = -1;
+    int flex_depth = -1;
+    int flex_row_y = 0;
+    (void)flex_row_y;
 
      
     if (m->title[0]) {
@@ -3474,6 +3660,9 @@ static void mysti_draw(Window *w, int cx, int cy, int cw, int ch) {
 
     for (int i = 0; i < m->n && printed < m->top + rows; i++) {
         MhEl *e = &m->els[i];
+        { int d = e->depth; if (d<0) d=0; if (d>=24) d=23;
+          if (e->maxw > 0) dmaxw[d] = e->maxw;
+          for (int z=d+1; z<24; z++) dmaxw[z] = 0; }
         if (e->tag == MH_TEXT) {
              
             if (e->align) {
@@ -3601,28 +3790,100 @@ static void mysti_draw(Window *w, int cx, int cy, int cw, int ch) {
         if (e->tag == MH_SPAN) { if (y >= m->top) col = mh_styled(w, cx, cy, cw, e, RGB(20,20,24), &y, col, &g); continue; }
         if (e->tag == MH_BLOCKQUOTE) { in_bq = 1; if (col > 0) { y++; col = 0; } if (y >= m->top) y++; continue; }
         if (e->tag == MH_P || e->tag == MH_DIV || e->tag == MH_HTML || e->tag == MH_BODY) {
-             
             if (e->display == 0) continue;
-            if (col > 0) { y++; col = 0; }
+            if (center_depth >= 0 && e->depth < center_depth) center_depth = -1;
+            if (flex_depth >= 0 && e->depth < flex_depth) flex_depth = -1;
+
+            /* absolute/fixed: draw box at position, do not consume normal flow */
+            if ((e->pos == 2 || e->pos == 3) && (e->width || e->height || e->bg || e->bw)) {
+                int bw_ = e->width ? e->width : (cw - left - right);
+                int bh_ = e->height ? e->height : cell_min;
+                int px = cx + left + e->left_px;
+                int py = cy + e->top_px;
+                if (e->pos == 2) py = cy + (y - m->top) * cell + e->top_px;
+                mh_paint_box(px, py, bw_, bh_, e);
+                continue;
+            }
+
+            /* basic flex row / grid: lay out direct children horizontally (wrap) */
+            if (((e->display == 3 || e->display == 4) && e->flexdir == 0) || e->display == 6) {
+                int pad[4], mar[4]; mh_unpack4(e->pad,pad); mh_unpack4(e->mar,mar);
+                int bw_ = e->width ? e->width : (cw - left - right);
+                if (e->maxw > 0 && bw_ > e->maxw) bw_ = e->maxw;
+                if (e->minw > 0 && bw_ < e->minw) bw_ = e->minw;
+                if (bw_ > cw - left - right) bw_ = cw - left - right;
+                int bh_ = e->height ? e->height : (cell * 2);
+                int px0 = (e->align == 1 || e->justify==1) ? cx + left + (cw-left-right-bw_)/2 : cx + left;
+                px0 += mar[3];
+                int py0 = cy + (y - m->top) * cell + 2 + mar[0];
+                if (e->bg || e->bw) mh_paint_box(px0, py0, bw_ + pad[1]+pad[3], bh_ + pad[0]+pad[2], e);
+                /* collect direct child items */
+                int child_idx[48]; int child_n=0;
+                for (int j=i+1; j<m->n && child_n<48; j++) {
+                    if (m->els[j].depth <= e->depth) break;
+                    if (m->els[j].depth == e->depth+1) child_idx[child_n++] = j;
+                }
+                int rowgap = e->rowgap > 0 ? e->rowgap : (e->gap > 0 ? e->gap : 8);
+                int colgap = e->colgap > 0 ? e->colgap : (e->gap > 0 ? e->gap : 8);
+                int gap = colgap;
+                int curx = px0 + pad[3];
+                int cury = py0 + pad[0];
+                int line_h = cell * 2;
+                int cols_n = (e->display == 6) ? (e->grid_cols > 0 ? e->grid_cols : (child_n > 0 ? (bw_ / 220 > 0 ? bw_ / 220 : 1) : 1)) : 0;
+                if (cols_n > 12) cols_n = 12;
+                for (int cci=0; cci<child_n; cci++) {
+                    MhEl *ce = &m->els[child_idx[cci]];
+                    const char *txt = ce->text[0]?ce->text:"";
+                    int iw = ce->basis > 0 ? ce->basis : (ce->width > 0 ? ce->width : (int)gfx_string_width(txt, ce->size>1?ce->size:1) + 12);
+                    int ih = ce->height > 0 ? ce->height : (cell * (ce->size>1?ce->size:1)) + 6;
+                    if (cols_n > 0) iw = (bw_ - pad[1]-pad[3] - gap*(cols_n-1)) / cols_n;
+                    else if (ce->grow > 0 && child_n > 0) iw = (bw_ - pad[1]-pad[3] - gap*(child_n-1)) * ce->grow / (100 * child_n);
+                    if (ce->minw > 0 && iw < ce->minw) iw = ce->minw;
+                    if (ce->maxw > 0 && iw > ce->maxw) iw = ce->maxw;
+                    if (iw < 40) iw = 40;
+                    if (curx + iw > px0 + bw_ - pad[1] && curx > px0 + pad[3]) { curx = px0 + pad[3]; cury += line_h + rowgap; }
+                    if (ce->bg || ce->bw) mh_paint_box(curx, cury, iw, ih, ce);
+                    if (txt[0]) gfx_draw_string(txt, curx + 4, cury + 4, mh_fg(ce, RGB(20,20,24)));
+                    if (ih + 6 > line_h) line_h = ih + 6;
+                    curx += iw + gap;
+                }
+                /* skip over children of this flex container */
+                while (i+1 < m->n && m->els[i+1].depth > e->depth) i++;
+                if (col > 0) { y++; col = 0; }
+                int used_h = (cury - (py0 + pad[0])) + line_h;
+                if (used_h < bh_) used_h = bh_;
+                y += (used_h + pad[0]+pad[2] + mar[0]+mar[2]) / cell + 1;
+                continue;
+            }
+
+            if (e->display == 3 || e->display == 4 || e->display == 6) { /* flex/grid */
+                flex_depth = e->depth;
+                if (e->justify == 1 || e->align == 1) center_depth = e->depth;
+            }
+            /* inline/inline-block/flex: keep flow compact */
+            if (e->display == 2 /*inline*/) { /* no forced break */ }
+            else { if (col > 0) { y++; col = 0; } }
             if (y >= m->top) {
                 if (e->width || e->height || e->bw || e->bg) {
-                     
                     int bw_ = e->width ? e->width : cw - left - right;
+                    int mw = e->maxw > 0 ? e->maxw : dmaxw[e->depth > 23 ? 23 : e->depth];
+                    if (mw > 0 && bw_ > mw) bw_ = mw;
+                    if (e->minw > 0 && bw_ < e->minw) bw_ = e->minw;
                     if (bw_ > cw - left - right) bw_ = cw - left - right;
-                     
                     if (y >= m->top + rows) { y++; continue; }
-                    int bh_ = e->height ? e->height : cell_min;
+                    int bh_ = e->height ? e->height : (e->minh ? e->minh : cell_min);
                     int pad[4], mar[4];
                     mh_unpack4(e->pad, pad);
                     mh_unpack4(e->mar, mar);
-                     
                     bw_ += pad[1] + pad[3];
                     bh_ += pad[0] + pad[2];
                     if (bw_ > cw - left - right) bw_ = cw - left - right;
                     int px  = e->align == 1 ? cx + left + (cw - left - right - bw_) / 2
                             : e->align == 2 ? cx + cw - right - bw_
                             : cx + left;
-                    px += mar[3];
+                    if (mar[1] == 127 && mar[3] == 127)
+                        px = cx + left + (cw - left - right - bw_) / 2;   /* margin: auto */
+                    else px += mar[3];
                     int py = cy + (y - m->top) * cell + 2 + mar[0];
                     mh_paint_box(px, py, bw_, bh_, e);
                     y += (bh_ + mar[0] + mar[2]) / cell + 1;
@@ -3648,7 +3909,44 @@ static void mysti_draw(Window *w, int cx, int cy, int cw, int ch) {
         if (e->tag == MH_UL || e->tag == MH_OL || e->tag == MH_LI) { if (col > 0) { y++; col = 0; } if (y >= m->top) { gfx_draw_char('*', cx + left, cy + (y - m->top)*cell + 2, RGB(20,20,24)); y++; } else y++; continue; }
         if (e->tag == MH_PRE) { if (col > 0) { y++; col = 0; } if (y >= m->top) y++; continue; }
         if (e->tag == MH_TABLE || e->tag == MH_TR || e->tag == MH_TD) { if (col > 0) { y++; col = 0; } if (y >= m->top) y++; continue; }
-        if (e->tag == MH_IMG) { if (col > 0) { y++; col = 0; } if (y >= m->top) { gfx_draw_string("[img]", cx + left, cy + (y - m->top)*cell + 2, RGB(120,120,140)); y++; } else y++; continue; }
+        if (e->tag == MH_IMG) {
+            if (col > 0) { y++; col = 0; }
+            char resolved[MYSTI_URL_MAX]; resolved[0]=0;
+            if (e->src[0]) mysti_resolve(m, e->src, resolved, (int)sizeof(resolved));
+            MystiImgCache *ic = resolved[0] ? mysti_img_find(resolved) : 0;
+            int iw = (e->width > 0 ? e->width : (ic && ic->px ? ic->w : 0));
+            int ih = (e->height > 0 ? e->height : (ic && ic->px ? ic->h : 0));
+            if (iw <= 0) iw = 160;
+            if (ih <= 0) ih = 80;
+            if (iw > cw - left - right) { int nw = cw-left-right; if(nw>20){ ih = ih * nw / iw; iw = nw; } }
+            int rows = (ih + cell - 1) / cell; if (rows < 1) rows = 1;
+            if (y + rows >= m->top && y < m->top + m->view_rows) {
+                int py = cy + (y - m->top) * cell + 2;
+                int ialign = e->align; if (center_depth >= 0 && ialign == 0) ialign = 1;
+                int ix = cx + left;
+                if (ialign == 1) ix = cx + left + (cw - left - right - iw) / 2;
+                else if (ialign == 2) ix = cx + cw - right - iw;
+                if (ix < cx + left) ix = cx + left;
+                if (ic && ic->px) {
+                    /* simple nearest-neighbor draw */
+                    for (int yy=0; yy<ih; yy++) {
+                        int sy = yy * ic->h / ih;
+                        for (int xx=0; xx<iw; xx++) {
+                            int sx = xx * ic->w / iw;
+                            uint32_t pxp = ic->px[sy*ic->w + sx];
+                            int a = (pxp>>24)&0xFF;
+                            if (a < 16) continue;
+                            gfx_put_pixel(ix + xx, py + yy, (pxp & 0x00FFFFFF));
+                        }
+                    }
+                } else {
+                    const char *lab = e->alt[0] ? e->alt : "[image]";
+                    gfx_draw_string(lab, ix, py, RGB(120,120,140));
+                }
+            }
+            y += rows;
+            continue;
+        }
 
          
         if (e->tag == MH_CENTER) { if (col > 0) { y++; col = 0; } continue; }
@@ -3676,7 +3974,9 @@ static void mysti_draw(Window *w, int cx, int cy, int cw, int ch) {
                 col = 0;
             }
             if (y >= m->top && y < m->top + rows) {
+                int ialign = e->align; if (center_depth >= 0 && ialign == 0) ialign = 1;
                 int px = cx + left + col * FONT_ADV;
+                if (ialign == 1) px = cx + left + (cw - left - right - pw) / 2;
                 int py = cy + (y - m->top) * cell + 2;
                 int ph = cell - 2;
                 if (pw < 10) pw = 10;
@@ -3974,6 +4274,12 @@ static int mysti_key(Window *w, EFI_INPUT_KEY *key) {
     if (kbd_mod_ctrl() &&
         (key->UnicodeChar == ',' || key->UnicodeChar == '<')) {
         m->side = !m->side;
+        return 1;
+    }
+
+    /* Ctrl+S — save/download current page */
+    if (kbd_mod_ctrl() && (key->UnicodeChar == 19 || key->UnicodeChar == 's' || key->UnicodeChar == 'S')) {
+        mysti_save_page(m);
         return 1;
     }
 
@@ -4344,6 +4650,56 @@ static int mysti_menu_at(MystiState *m, int cx, int cy, int mx, int my) {
     return -1;
 }
 
+static void mysti_save_page(MystiState *m) {
+    if (!m->html || m->html_len <= 0) { mysti_msg(m, "nothing to save"); return; }
+    if (!g_root_fs) { mysti_msg(m, "no disk"); return; }
+
+    /* ensure /DOWNLOADS exists */
+    {   UINT32 dc = FSB_ROOT; char leaf[FAT32_NAME_MAX], dircase[256];
+        if (fsb_resolve(g_root_fs, "/DOWNLOADS", &dc, leaf, sizeof(leaf), dircase, sizeof(dircase)) == 0) {
+            Fat32Entry e; if (fsb_find(g_root_fs, dc, leaf, &e) != 0) fat32_mkdir(g_root_fs, dc, leaf);
+        } else {
+            fat32_mkdir(g_root_fs, FSB_ROOT, "DOWNLOADS");
+        }
+    }
+
+    /* pick a name from URL */
+    char name[64]; int ni = 0;
+    const char *src = m->url[0] ? m->url : (m->path[0] ? m->path : "page.html");
+    const char *last = src;
+    /* skip scheme://host */
+    const char *p = src;
+    while (*p && *p != ':') p++;
+    if (p[0]==':' && p[1]=='/' && p[2]=='/') { p += 3; while (*p && *p != '/') p++; last = (*p=='/') ? p+1 : p; }
+    for (const char *q = last; *q; q++) if (*q == '/' && q[1]) last = q + 1;
+    for (int i = 0; last[i] && last[i] != '?' && last[i] != '#' && ni < 48; i++) {
+        char c = last[i];
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '"' || c == '<' || c == '>' || c == '|' || c < 32) c = '_';
+        name[ni++] = c;
+    }
+    if (ni == 0 || (ni==1 && name[0]=='_')) { const char *d="page.html"; ni=0; while(d[ni]) { name[ni]=d[ni]; ni++; } }
+    /* add extension if missing */
+    int hasdot = 0; for (int i = 0; i < ni; i++) if (name[i] == '.') hasdot = 1;
+    if (!hasdot && ni < 56) { name[ni++]='.'; name[ni++]='h'; name[ni++]='t'; name[ni++]='m'; name[ni++]='l'; }
+    name[ni] = 0;
+
+    char full[128]; int pi = 0;
+    const char *pfx = "/DOWNLOADS/"; while (*pfx) full[pi++] = *pfx++;
+    for (int i = 0; name[i] && pi < 120; i++) full[pi++] = name[i];
+    full[pi] = 0;
+
+    UINT32 dc = FSB_ROOT; char leaf[FAT32_NAME_MAX], dircase[256];
+    if (fsb_resolve(g_root_fs, full, &dc, leaf, sizeof(leaf), dircase, sizeof(dircase)) != 0) { mysti_msg(m, "save failed (path)"); return; }
+    { Fat32Entry e; if (fsb_find(g_root_fs, dc, leaf, &e) == 0) fat32_delete(g_root_fs, dc, leaf); }
+    int rc = fat32_write_file(g_root_fs, dc, leaf, m->html, (UINT32)m->html_len);
+    if (rc == 0) {
+        mysti_msg(m, "saved to /DOWNLOADS");
+        fbcon_puts("mysti: saved "); fbcon_puts(full); fbcon_puts("\n");
+    } else {
+        mysti_msg(m, "save failed");
+    }
+}
+
 static void mysti_menu_run(Window *w, int pick) {
     MystiState *m = (MystiState *)w->state;
     m->menu = 0;
@@ -4368,6 +4724,7 @@ static void mysti_menu_run(Window *w, int pick) {
         case MY_MENU_NEWTAB: mysti_tab_new(m);    break;
         case MY_MENU_CLOSETAB: mysti_tab_close(m, m->cur); break;
         case MY_MENU_OPEN:   mysti_pick_open(m);  break;
+        case MY_MENU_SAVE:   mysti_save_page(m);  break;
         case MY_MENU_SOURCE: {
              
             if (!m->has_path || !m->path[0]) { mysti_msg(m, "nothing open"); break; }
@@ -4380,6 +4737,18 @@ static void mysti_menu_run(Window *w, int pick) {
         }
         case MY_MENU_TOP:    m->top = 0; break;
         case MY_MENU_SETTINGS: m->side = 1; break;
+        case MY_MENU_INSPECT:
+        case MY_MENU_INSPECT_LNK: {
+            /* open devtools on the Elements tab, scrolled to the right-clicked element */
+            m->dev = 1; m->dev_tab = 1; m->dev_top = 0;
+            if (m->inspect_el >= 0 && m->inspect_el < m->n) {
+                m->dev_top = m->inspect_el;
+                int maxt = mysti_dev_total(m) - m->dev_rows; if (maxt < 0) maxt = 0;
+                if (m->dev_top > maxt) m->dev_top = maxt;
+            }
+            mysti_msg(m, "inspecting element");
+            break;
+        }
         default: break;
     }
 }
@@ -4443,7 +4812,7 @@ static void mysti_mouse(Window *w, int mx, int my, int kind) {
     if (m->dev && m->dev_h > 0 && my >= m->dev_y && my < m->dev_y + m->dev_h) {
         if (kind == WM_MOUSE_PRESS) {
             int lx = mx - cx, ly = my - m->dev_y;
-            for (int i = 0; i < 2; i++)
+            for (int i = 0; i < 3; i++)
                 if (rect_hit(m->r_devtab[i], lx, ly)) {
                     if (m->dev_tab != i) { m->dev_tab = i; m->dev_top = 0; }
                     return;
@@ -4455,6 +4824,7 @@ static void mysti_mouse(Window *w, int mx, int my, int kind) {
      
     if (kind == WM_MOUSE_RIGHT) {
         int rr = mysti_run_at(m, mx, (my - cy - m->chrome_h) / (FONT_W + 2));
+        m->inspect_el = (rr >= 0) ? m->run[rr].el : -1;
         if (rr >= 0) {
             MhEl *he = &m->els[m->run[rr].el];
             if (he->tag == MH_A && he->href[0]) {
@@ -4722,6 +5092,7 @@ void mysti_load_path(const char *p) {
     g_pending[i] = 0;
 }
 
+
 static void mysti_open(Window *w) {
     MystiState *m = (MystiState *)w->state;
     if (!m) return;
@@ -4766,6 +5137,9 @@ static void mysti_open(Window *w) {
         }
     }
     m->dev = m->cfg_devtools;
+    g_console_n = 0;
+    mysti_console(m, "Mysti devtools ready - F12 toggles, right-click for Inspect");
+    mysti_console(m, "UA: Chrome/120 (HTTP + navigator.userAgent)");
 
      
     if (g_pending[0]) {
@@ -4817,6 +5191,10 @@ static void mysti_close(Window *w) {
     }
 }
 
+static void mysti_context_menu(Window *w, int mx, int my) {
+    mysti_mouse(w, mx, my, WM_MOUSE_RIGHT);
+}
+
 const App app_mysti = {
     .name = "Mysti",
     .icon_kind = ICON_STORE,
@@ -4829,5 +5207,6 @@ const App app_mysti = {
     .tick = mysti_tick,
     .close = mysti_close,
     .mouse = mysti_mouse,
+    .context_menu = mysti_context_menu,
     .wheel = mysti_wheel,
 };

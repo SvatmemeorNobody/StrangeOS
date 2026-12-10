@@ -13,6 +13,11 @@ static int  g_n_lines = 0;
 
 static char g_input[256];
 static int  g_input_len = 0;
+static char g_hint[256];
+static int  g_hint_len = 0;
+static char g_prompt_label[32] = "strange";
+static UINT32 g_prompt_color = 0;
+static UINT32 g_input_color = 0;
 
  
 #define SS_HIST 64
@@ -47,6 +52,32 @@ static void input_set(const char *t) {
     for (; t[i] && i < 255; i++) { g_input[i] = t[i]; }
     g_input[i] = 0;
     g_input_len = i;
+}
+
+static int starts_with(const char *s, const char *pfx){
+    int i=0; while(pfx[i]){ if(s[i]!=pfx[i]) return 0; i++; } return 1;
+}
+
+static void hint_update(void){
+    g_hint[0]=0; g_hint_len=0;
+    if(g_input_len==0) return;
+    /* history suggestion (most recent) */
+    for(int h=g_hist_n-1; h>=0; h--){
+        if(starts_with(g_hist[h], g_input) && g_hist[h][g_input_len]){
+            int i=0; while(g_hist[h][i] && i<255){ g_hint[i]=g_hist[h][i]; i++; } g_hint[i]=0; g_hint_len=i; return;
+        }
+    }
+    /* command completion */
+    char comp[128];
+    if(ss_complete(g_input, comp, sizeof(comp))){
+        int i=0; while(comp[i] && i<255){ g_hint[i]=comp[i]; i++; } g_hint[i]=0; g_hint_len=i;
+    }
+}
+
+static void hint_accept(void){
+    if(g_hint_len > g_input_len){
+        input_set(g_hint);
+    }
 }
 
 static void hist_save_draft(void) {
@@ -85,8 +116,9 @@ static int g_scroll_pinned = 0;
 
 static void build_prompt(char *dst, int max) {
     int i = 0;
-    for (const char *t = "strange>"; *t && i < max - 1; t++) dst[i++] = *t;
-
+    for (const char *t = g_prompt_label; *t && i < max - 1; t++) dst[i++] = *t;
+    if (i < max - 1) dst[i++] = '>';
+    /* space */
     const char *cwd = ss_cwd();
     int n = 0;
     while (cwd[n]) n++;
@@ -94,7 +126,6 @@ static void build_prompt(char *dst, int max) {
     if (n <= PROMPT_PATH_MAX) {
         for (int k = 0; cwd[k] && i < max - 1; k++) dst[i++] = cwd[k];
     } else {
-         
         for (const char *t = ".."; *t && i < max - 1; t++) dst[i++] = *t;
         int start = n - (PROMPT_PATH_MAX - 2);
         if (start < 0) start = 0;
@@ -127,13 +158,14 @@ static void shell_open(Window *w) {
     g_n_lines = 0;
     g_input_len = 0;
     g_input[0] = 0;
-     
+    g_hint[0] = 0; g_hint_len = 0;
     g_hist_pos = -1;
     g_draft_len = 0;
     g_draft[0] = 0;
     ss_init(ss_push);
-    ss_push("StrangeShell v0.2");
-    ss_push("Type 'help' for commands.");
+    ss_push("StrangeShell v0.3  (TUI)");
+    ss_push("Type 'help' for commands. Tab completes. Up/Down history.");
+    ss_push("Try: alias ll='ls'   alias   unalias ll   lemu /TESTDYN.ELF");
     ss_push("");
 }
 
@@ -141,14 +173,45 @@ static void shell_close(Window *w) { (void)w; }
 
 static void shell_draw(Window *w, int cx, int cy, int cw, int ch) {
     (void)w;
-    (void)theme_current();
+    const Theme *T = theme_current();
 
-    UINT32 bg = RGB(12, 12, 16);
+    UINT32 bg = RGB(10, 12, 14);
+    UINT32 panel = RGB(18, 22, 28);
+    UINT32 border = RGB(45, 60, 70);
+    UINT32 text = RGB(214, 232, 220);
+    UINT32 dim = RGB(120, 140, 150);
+    UINT32 accent = g_prompt_color ? g_prompt_color : RGB(120, 220, 180);
+    UINT32 incol = g_input_color ? g_input_color : RGB(236, 240, 244);
     gfx_fill_rect(cx, cy, cw, ch, bg);
 
+    /* header */
+    gfx_fill_rect(cx, cy, cw, 24, panel);
+    gfx_fill_rect(cx, cy+23, cw, 1, border);
+    gfx_draw_string("StrangeShell", cx + 10, cy + 7, accent);
+    char hdr[96]; int hn=0;
+    const char *cwd = ss_cwd(); while(cwd && *cwd && hn < 70){ hdr[hn++]=*cwd++; } hdr[hn]=0;
+    gfx_draw_string(hdr, cx + cw - 10 - gfx_string_width(hdr,1), cy + 7, dim);
+
+    /* footer / status */
+    int foot_h = 18;
+    gfx_fill_rect(cx, cy + ch - foot_h, cw, foot_h, panel);
+    gfx_fill_rect(cx, cy + ch - foot_h, cw, 1, border);
+    char st[128]; int sn=0;
+    const char *s1="Tab:complete  Up/Down:history  PgUp/PgDn:scroll  history:";
+    while(*s1 && sn<120) st[sn++]=*s1++;
+    /* append history count */
+    int hc=g_hist_n; char tmp[16]; int ti=0; if(hc==0) tmp[ti++]='0'; else { char r[16]; int ri=0; while(hc>0&&ri<15){r[ri++]=('0'+(hc%10));hc/=10;} while(ri>0) tmp[ti++]=r[--ri]; } tmp[ti]=0;
+    while(ti>0 && sn<126) { /* no-op */ break; }
+    for(int k=0; tmp[k] && sn<126; k++) st[sn++]=tmp[k];
+    if(g_scroll>0){ const char *sc="  [scroll]"; while(*sc && sn<126) st[sn++]=*sc++; }
+    st[sn]=0;
+    gfx_draw_string(st, cx + 8, cy + ch - foot_h + 5, dim);
+
     int line_h = 12;
-    int pad = 8;
-    int max_visible = (ch - pad * 2 - line_h) / line_h;
+    int pad = 10;
+    int top = cy + 30;
+    int input_y_reserved = line_h + 10;
+    int max_visible = (ch - 30 - foot_h - input_y_reserved) / line_h;
     if (max_visible < 1) max_visible = 1;
     if (max_visible > SS_ROWS) max_visible = SS_ROWS;
 
@@ -156,23 +219,37 @@ static void shell_draw(Window *w, int cx, int cy, int cw, int ch) {
     if (first < 0) first = 0;
     if (first > g_n_lines) first = g_n_lines;
 
-    int y = cy + pad;
+    int y = top;
     for (int i = first; i < g_n_lines; i++) {
-        gfx_draw_string(g_lines[i], cx + pad, y, RGB(210, 240, 210));
+        UINT32 lc = text;
+        if (g_lines[i][0]=='u' && g_lines[i][1]=='n' && g_lines[i][2]=='k' && g_lines[i][3]=='n') lc = RGB(255,140,120);
+        gfx_draw_string(g_lines[i], cx + pad, y, lc);
         y += line_h;
     }
 
+    /* input separator */
+    int iy = cy + ch - foot_h - line_h - 8;
+    if (iy < y) iy = y;
+    gfx_fill_rect(cx + 6, iy - 4, cw - 12, 1, border);
+
     char prompt[64];
     build_prompt(prompt, sizeof(prompt));
-    gfx_draw_string(prompt, cx + pad, y, RGB(120, 200, 255));
+    gfx_draw_string(prompt, cx + pad, iy, accent);
     int px = cx + pad + gfx_string_width(prompt, 1);
-    gfx_draw_string(g_input, px, y, RGB(230, 230, 240));
+    gfx_draw_string(g_input, px, iy, incol);
+
+    /* hint (ghost) */
+    if (g_hint_len > g_input_len && starts_with(g_hint, g_input)) {
+        const char *ghost = g_hint + g_input_len;
+        int gx = px + gfx_string_width(g_input, 1);
+        gfx_draw_string(ghost, gx, iy, RGB(80, 95, 100));
+    }
 
     static int blink = 0;
     blink = (blink + 1) % 40;
     if (blink < 20) {
         int cur_x = px + gfx_string_width(g_input, 1);
-        gfx_fill_rect(cur_x, y, 7, 8, RGB(230, 230, 240));
+        gfx_fill_rect(cur_x, iy, 7, 9, incol);
     }
 }
 
@@ -199,14 +276,22 @@ static int shell_key(Window *w, EFI_INPUT_KEY *key) {
         g_input_len = 0;
         g_input[0] = 0;
         g_hist_pos = -1;          /* leave history browsing mode */
+        g_hint[0]=0; g_hint_len=0;
+        return 1;
+    }
+
+    /* Tab: accept hint / complete */
+    if (key->UnicodeChar == '\t' || key->UnicodeChar == 9) {
+        if (g_hint_len > g_input_len) { hint_accept(); hint_update(); }
+        else { char comp[128]; if (ss_complete(g_input, comp, sizeof(comp))) { input_set(comp); hint_update(); } }
         return 1;
     }
 
      
     if (key->UnicodeChar == 0) {
         switch (key->ScanCode) {
-            case 0x01: g_scroll = 0; g_scroll_pinned = 0; hist_prev(); return 1;
-            case 0x02: g_scroll = 0; g_scroll_pinned = 0; hist_next(); return 1;
+            case 0x01: g_scroll = 0; g_scroll_pinned = 0; hist_prev(); hint_update(); return 1;
+            case 0x02: g_scroll = 0; g_scroll_pinned = 0; hist_next(); hint_update(); return 1;
             case 0x07: g_scroll += 10; g_scroll_pinned = 1; return 1;  /* PgUp */
             case 0x08: g_scroll -= 10;                                /* PgDn */
                       if (g_scroll < 0) g_scroll = 0;
@@ -221,12 +306,14 @@ static int shell_key(Window *w, EFI_INPUT_KEY *key) {
             g_input_len--;
             g_input[g_input_len] = 0;
         }
+        hint_update();
         return 1;
     }
 
     if (key->UnicodeChar >= 32 && key->UnicodeChar < 127 && g_input_len < 254) {
         g_input[g_input_len++] = (char)key->UnicodeChar;
         g_input[g_input_len] = 0;
+        hint_update();
     }
 }
 

@@ -22,7 +22,7 @@ static unsigned char             iobuf[BR_SSL_BUFSIZE_BIDI];
 
 static int bs_read(void *ctx, unsigned char *buf, size_t len) {
     int s = *(int *)ctx;
-    int r = net_tcp_recv(s, buf, (int)len, 5000);
+    int r = net_tcp_recv(s, buf, (int)len, 1500);
     if (r <= 0) return -1;
     return r;
 }
@@ -60,6 +60,8 @@ int tls_connect(UINT32 ip, UINT16 port, const char *hostname) {
         RtcTime t;
         rtc_read(&t);
         UINT64 unix_time = rtc_to_unix(&t);
+        /* If RTC is unset/wrong, use a sane fallback so cert validation works. */
+        if (unix_time < 1704067200ULL) /* 2024-01-01 */ unix_time = 1769904000ULL; /* 2026-02-01 */
         uint32_t days    = (uint32_t)(unix_time / 86400ULL) + 719528;
         uint32_t secs    = (uint32_t)(unix_time % 86400ULL);
         br_x509_minimal_set_time(&xc, days, secs);

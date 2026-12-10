@@ -118,13 +118,9 @@ static int css_inline_num(const char *attr, const char *prop, int dflt) {
     int n = 0;
     const char *v = css_inline(attr, prop, &n);
     if (!v || n == 0) return dflt;
-    int val = 0, got = 0;
-    for (int i = 0; i < n && v[i] >= '0' && v[i] <= '9'; i++) {
-        val = val * 10 + (v[i] - '0');
-        if (val > 100000) return dflt;
-        got = 1;
-    }
-    return got ? val : dflt;
+    /* shared length parser: px, em, rem, %, unitless (base 16px) */
+    int val = css_len_px(v, n, 16);
+    return val < 0 ? dflt : val;
 }
  
 static int css_inline_kw(const char *attr, const char *prop,
@@ -214,6 +210,27 @@ static int tag_id(const char *s, int n) {
     if (n == 10) {
         if (s[0]=='b' && s[1]=='l' && s[2]=='o' && s[3]=='c' && s[4]=='k' &&
             s[5]=='q' && s[6]=='u' && s[7]=='o' && s[8]=='t' && s[9]=='e') return MH_BLOCKQUOTE;
+    }
+    /* modern semantic tags mapped to existing layout primitives */
+    if (n == 3) { if (s[0]=='n'&&s[1]=='a'&&s[2]=='v') return MH_DIV; }
+    if (n == 4) { if (s[0]=='m'&&s[1]=='a'&&s[2]=='i'&&s[3]=='n') return MH_DIV; }
+    if (n == 5) { if (s[0]=='a'&&s[1]=='s'&&s[2]=='i'&&s[3]=='d'&&s[4]=='e') return MH_DIV; }
+    if (n == 6) {
+        if (s[0]=='h'&&s[1]=='e'&&s[2]=='a'&&s[3]=='d'&&s[4]=='e'&&s[5]=='r') return MH_DIV;
+        if (s[0]=='f'&&s[1]=='o'&&s[2]=='o'&&s[3]=='t'&&s[4]=='e'&&s[5]=='r') return MH_DIV;
+        if (s[0]=='f'&&s[1]=='i'&&s[2]=='g'&&s[3]=='u'&&s[4]=='r'&&s[5]=='e') return MH_DIV;
+        if (s[0]=='h'&&s[1]=='g'&&s[2]=='r'&&s[3]=='o'&&s[4]=='u'&&s[5]=='p') return MH_DIV;
+    }
+    if (n == 7) {
+        if (s[0]=='s'&&s[1]=='e'&&s[2]=='c'&&s[3]=='t'&&s[4]=='i'&&s[5]=='o'&&s[6]=='n') return MH_DIV;
+        if (s[0]=='a'&&s[1]=='r'&&s[2]=='t'&&s[3]=='i'&&s[4]=='c'&&s[5]=='l'&&s[6]=='e') return MH_DIV;
+        if (s[0]=='p'&&s[1]=='i'&&s[2]=='c'&&s[3]=='t'&&s[4]=='u'&&s[5]=='r'&&s[6]=='e') return MH_DIV;
+        if (s[0]=='s'&&s[1]=='u'&&s[2]=='m'&&s[3]=='m'&&s[4]=='a'&&s[5]=='r'&&s[6]=='y') return MH_DIV;
+        if (s[0]=='d'&&s[1]=='e'&&s[2]=='t'&&s[3]=='a'&&s[4]=='i'&&s[5]=='l'&&s[6]=='s') return MH_DIV;
+        if (s[0]=='a'&&s[1]=='d'&&s[2]=='d'&&s[3]=='r'&&s[4]=='e'&&s[5]=='s'&&s[6]=='s') return MH_DIV;
+    }
+    if (n == 10) {
+        if (s[0]=='f'&&s[1]=='i'&&s[2]=='g'&&s[3]=='c'&&s[4]=='a'&&s[5]=='p'&&s[6]=='t'&&s[7]=='i'&&s[8]=='o'&&s[9]=='n') return MH_DIV;
     }
     return -1;
 }
@@ -875,6 +892,7 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
 
         /* Attributes. */
         char href[ED_PATH_MAX] = "", src[ED_PATH_MAX] = "", alt[48] = "";
+        static char href_full[600], src_full[600]; href_full[0]=0; src_full[0]=0;
         int cls = 0;
          
         char cls_name[96] = "";
@@ -885,6 +903,8 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
          * point where it is known that this tag IS an input. */
         char aname[48] = "", avalue[64] = "", atype[12] = "", aplace[48] = "";
         char aaction[96] = "", amethod[8] = "", atitle[48] = "", arel[32] = "";
+        char abgcolor[16] = "";
+        char aalign[16] = "";
         int  asize = 0;
         for (;;) {
             const char *aprev = p;
@@ -899,13 +919,14 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
             }
             an[al] = 0;
             while (*p == ' ') p++;
-            char val[ED_PATH_MAX]; int vl = 0;
+            static char val[600]; int vl = 0;
+            int vcap = (int)(sizeof(val)) - 1;
             if (*p == '=') {
                 p++;
                 while (*p == ' ') p++;
                 char q = 0;
                 if (*p == '"' || *p == '\'') { q = *p++; }
-                while (*p && *p != '>' && vl < ED_PATH_MAX - 1) {
+                while (*p && *p != '>' && vl < vcap) {
                     if (q && *p == q) { p++; break; }
                     if (!q && (*p == ' ' || *p == '\t')) break;
                     val[vl++] = *p++;
@@ -915,11 +936,18 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
              
             if (p == aprev) p++;
              
-            decode_entities(val, ED_PATH_MAX);
-            if (al == 4 && an[0]=='h' && an[1]=='r' && an[2]=='e' && an[3]=='f')
-                { int i=0; while (val[i] && i < ED_PATH_MAX-1) { href[i]=val[i]; i++; } href[i]=0; }
-            else if (al == 3 && an[0]=='s' && an[1]=='r' && an[2]=='c')
-                { int i=0; while (val[i] && i < ED_PATH_MAX-1) { src[i]=val[i]; i++; } src[i]=0; }
+            decode_entities(val, vcap + 1);
+            if (al == 4 && an[0]=='h' && an[1]=='r' && an[2]=='e' && an[3]=='f') {
+                { int i=0; while (val[i] && i < 599) { href_full[i]=val[i]; i++; } href_full[i]=0; }
+                int i=0; while (val[i] && i < ED_PATH_MAX-1) { href[i]=val[i]; i++; } href[i]=0;
+            }
+            else if (al == 3 && an[0]=='s' && an[1]=='r' && an[2]=='c') {
+                { int i=0; while (val[i] && i < 599) { src_full[i]=val[i]; i++; } src_full[i]=0; }
+                int i=0; while (val[i] && i < ED_PATH_MAX-1) { src[i]=val[i]; i++; } src[i]=0;
+            }
+            else if (al == 8 && an[0]=='d' && an[1]=='a' && an[2]=='t' && an[3]=='a' && an[4]=='-' && an[5]=='s' && an[6]=='r' && an[7]=='c') {
+                if (!src[0]) { int i=0; while (val[i] && i < ED_PATH_MAX-1) { src[i]=val[i]; i++; } src[i]=0; }
+            }
             else if (al == 3 && an[0]=='a' && an[1]=='l' && an[2]=='t')
                 { int i=0; while (val[i] && i < 47) { alt[i]=val[i]; i++; } alt[i]=0; }
             else if (al == 4 && an[0]=='n' && an[1]=='a' && an[2]=='m' && an[3]=='e')
@@ -946,6 +974,12 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
                 int sv = 0;
                 for (int q = 0; val[q]; q++) if (val[q] >= '0' && val[q] <= '9') sv = sv*10 + (val[q]-'0');
                 asize = sv;
+            }
+            else if (al == 7 && an[0]=='b' && an[1]=='g' && an[2]=='c' && an[3]=='o' && an[4]=='l' && an[5]=='o' && an[6]=='r') {
+                int i=0; while (val[i] && i < 15) { abgcolor[i]=val[i]; i++; } abgcolor[i]=0;
+            }
+            else if (al == 5 && an[0]=='a' && an[1]=='l' && an[2]=='i' && an[3]=='g' && an[4]=='n') {
+                int i=0; while (val[i] && i < 15) { char c=val[i]; if(c>='A'&&c<='Z') c=c-'A'+'a'; aalign[i]=c; i++; } aalign[i]=0;
             }
             else if (al == 2 && an[0]=='i' && an[1]=='d')
                 mh_id_add(val, n);           
@@ -984,7 +1018,7 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
                         arel[ri+3]=='l' && arel[ri+4]=='e' && arel[ri+5]=='s' &&
                         arel[ri+6]=='h' && arel[ri+7]=='e' && arel[ri+8]=='e' && arel[ri+9]=='t') { is_css = 1; break; }
                 }
-                if (is_css && href[0]) ext_add_css(href);
+                if (is_css && href_full[0]) ext_add_css(href_full);
             }
             continue;
         }
@@ -1005,7 +1039,7 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
                     }
                     if (name[m] == 0 && (q[m] == '>' || q[m] == ' ' || q[m] == '\t' || q[m] == '\n' || q[m] == '\r')) {
                         if (t == MH_STYLE) { if (!g_restyle) css_parse(body, (int)(p - body)); }
-                        else if (src[0])   { if (!g_restyle) ext_add_js(src); }
+                        else if (src_full[0]) { if (!g_restyle) ext_add_js(src_full); }
                         else               { if (!g_restyle) js_script_add(body, (int)(p - body)); }
                         while (*p && *p != '>') p++;
                         if (*p) p++;
@@ -1018,7 +1052,7 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
              
             if (!found) {
                 if (t == MH_STYLE) { if (!g_restyle) css_parse(body, (int)(p - body)); }
-                else if (src[0])   { if (!g_restyle) ext_add_js(src); }
+                else if (src_full[0]) { if (!g_restyle) ext_add_js(src_full); }
                 else               { if (!g_restyle) js_script_add(body, (int)(p - body)); }
             }
             continue;
@@ -1031,6 +1065,11 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
         int my_italic = css_lookup_int(t, cls_name, "font-style", 0);
         int my_under  = css_lookup_int(t, cls_name, "text-decoration", 0);
         int my_align  = css_lookup_int(t, cls_name, "text-align", 0);
+        if (aalign[0]) {
+            if (aalign[0]=='c') my_align = 1;
+            else if (aalign[0]=='r') my_align = 2;
+            else if (aalign[0]=='l') my_align = 0;
+        }
          
         int my_w  = css_lookup_int(t, cls_name, "width", 0);
         int my_h  = css_lookup_int(t, cls_name, "height", 0);
@@ -1041,6 +1080,26 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
         int my_pad  = css_lookup_int(t, cls_name, "padding", 0);
         int my_mar  = css_lookup_int(t, cls_name, "margin", 0);
         int my_disp = css_lookup_int(t, cls_name, "display", 1);
+        int my_pos  = css_lookup_int(t, cls_name, "position", 0);
+        int my_just = css_lookup_int(t, cls_name, "justify-content", 0);
+        int my_ait  = css_lookup_int(t, cls_name, "align-items", 0);
+        int my_fdir = css_lookup_int(t, cls_name, "flex-direction", 0);
+        int my_gap  = css_lookup_int(t, cls_name, "gap", 0);
+        int my_top  = css_lookup_int(t, cls_name, "top", 0);
+        int my_left = css_lookup_int(t, cls_name, "left", 0);
+        int my_right= css_lookup_int(t, cls_name, "right", 0);
+        int my_bot  = css_lookup_int(t, cls_name, "bottom", 0);
+        int my_maxw = css_lookup_int(t, cls_name, "max-width", 0);
+        int my_minh = css_lookup_int(t, cls_name, "min-height", 0);
+        int my_minw = css_lookup_int(t, cls_name, "min-width", 0);
+        int my_grow = css_lookup_int(t, cls_name, "flex-grow", 0);
+        int my_shrink = css_lookup_int(t, cls_name, "flex-shrink", 1);
+        int my_basis = css_lookup_int(t, cls_name, "flex-basis", 0);
+        int my_gcols = css_lookup_int(t, cls_name, "grid-template-columns", 0);
+        int my_rgap = css_lookup_int(t, cls_name, "row-gap", 0);
+        int my_cgap = css_lookup_int(t, cls_name, "column-gap", 0);
+        int my_opacity = css_lookup_int(t, cls_name, "opacity", 100);
+        int my_boxsizing = css_lookup_int(t, cls_name, "box-sizing", 0);
         int my_xf   = css_lookup_int(t, cls_name, "text-transform", 0);
         int my_lsp  = css_lookup_int(t, cls_name, "letter-spacing", 0);
         int my_lh   = css_lookup_int(t, cls_name, "line-height", 100);
@@ -1088,11 +1147,61 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
             if (bw > 0 && bw <= 2000) my_w = bw;
             int hh = css_inline_num(style_attr, "height", 0);
             if (hh > 0 && hh <= 2000) my_h = hh;
+            int pd = css_inline_num(style_attr, "padding", 0);
+            if (pd > 0) my_pad = pd;
+            int mg = css_inline_num(style_attr, "margin", 0);
+            if (mg > 0) my_mar = mg;
+            int itop = css_inline_num(style_attr, "top", -99999);
+            if (itop != -99999) my_top = itop;
+            int ileft = css_inline_num(style_attr, "left", -99999);
+            if (ileft != -99999) my_left = ileft;
+            int iright = css_inline_num(style_attr, "right", -99999);
+            if (iright != -99999) my_right = iright;
+            int ibot = css_inline_num(style_attr, "bottom", -99999);
+            if (ibot != -99999) my_bot = ibot;
+            int igap = css_inline_num(style_attr, "gap", 0);
+            if (igap > 0) my_gap = igap;
+            int imw = css_inline_num(style_attr, "max-width", -1);
+            if (imw >= 0) my_maxw = imw;
+            int inw = css_inline_num(style_attr, "min-width", -1);
+            if (inw >= 0) my_minw = inw;
+            int igr = css_inline_num(style_attr, "flex-grow", -1);
+            if (igr >= 0) my_grow = igr;
+            int ibs = css_inline_num(style_attr, "flex-basis", -1);
+            if (ibs >= 0) my_basis = ibs;
+            int irg = css_inline_num(style_attr, "row-gap", -1);
+            if (irg >= 0) my_rgap = irg;
+            int icg = css_inline_num(style_attr, "column-gap", -1);
+            if (icg >= 0) my_cgap = icg;
+            int iop = css_inline_num(style_attr, "opacity", -1);
+            if (iop >= 0) my_opacity = iop > 100 ? 100 : iop;
+            {
+                int pn=0; const char *pv = css_inline(style_attr, "box-sizing", &pn);
+                if (pv && pn>0 && pv[0]=='b') my_boxsizing=1;
+            }
+            {
+                int pn=0; const char *pv = css_inline(style_attr, "position", &pn);
+                if (pv && pn>0){ if(pv[0]=='f') my_pos=3; else if(pv[0]=='a') my_pos=2; else if(pv[0]=='r') my_pos=1; else if(pv[0]=='s'&&pn>1&&pv[1]=='t') my_pos=4; else if(pv[0]=='s') my_pos=0; }
+                pn=0; pv = css_inline(style_attr, "display", &pn);
+                if (pv && pn>0){ if(pv[0]=='f'&&pn>4&&pv[5]=='g') my_disp=6; else if(pv[0]=='f') my_disp=3; else if(pv[0]=='n') my_disp=0; else if(pv[0]=='b') my_disp=1; else if(pv[0]=='i'&&pn>6) my_disp=4; else if(pv[0]=='i') my_disp=2; }
+                pn=0; pv = css_inline(style_attr, "justify-content", &pn);
+                if (pv && pn>0){ if(pv[0]=='c') my_just=1; else if(pv[0]=='f'&&pn>5&&pv[5]=='e') my_just=2; else if(pv[0]=='s'&&pn>6&&pv[6]=='b') my_just=3; else if(pv[0]=='s'&&pn>6&&pv[6]=='a') my_just=4; else my_just=0; }
+                pn=0; pv = css_inline(style_attr, "align-items", &pn);
+                if (pv && pn>0){ if(pv[0]=='c') my_ait=1; else if(pv[0]=='f'&&pn>5&&pv[5]=='e') my_ait=2; else if(pv[0]=='s') my_ait=3; else my_ait=0; }
+            }
 
             my_bold   = css_inline_kw(style_attr, "font-weight",      "bold",      "normal", my_bold);
             my_under  = css_inline_kw(style_attr, "text-decoration", "underline", "none",    my_under);
             int it    = css_inline_kw(style_attr, "font-style",       "italic",    "normal", my_italic);
             if (it >= 0) my_italic = it;
+            {
+                int ta_n=0; const char *ta = css_inline(style_attr, "text-align", &ta_n);
+                if (ta && ta_n>0) {
+                    if (ta[0]=='c') my_align = 1;
+                    else if (ta[0]=='r') my_align = 2;
+                    else if (ta[0]=='l') my_align = 0;
+                }
+            }
         }
         if (my_hidden) my_disp = 0;
 
@@ -1116,6 +1225,11 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
           e->alt[i] = 0; }
         e->cls = cls;
         e->fg = my_fg;
+        if (!my_bg && abgcolor[0]) {
+            int bl=0; while(abgcolor[bl]) bl++;
+            MHColor bc = css_colour(abgcolor, bl);
+            if (bc) my_bg = bc;
+        }
         e->bg = my_bg;
         e->bold = my_bold;
         e->italic = my_italic;
@@ -1126,6 +1240,12 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
         e->bc = my_bc; e->radius = my_rad;
         e->bstyle = my_bs; e->pad = my_pad; e->mar = my_mar;
         e->display = my_disp; e->xform = my_xf;
+        e->pos = my_pos; e->justify = my_just; e->aitems = my_ait; e->flexdir = my_fdir; e->gap = my_gap;
+        e->top_px = my_top; e->left_px = my_left; e->right_px = my_right; e->bottom_px = my_bot;
+        e->maxw = my_maxw; e->minw = my_minw; e->minh = my_minh;
+        e->grow = my_grow; e->shrink = my_shrink; e->basis = my_basis;
+        e->grid_cols = my_gcols; e->rowgap = my_rgap; e->colgap = my_cgap;
+        e->opacity = my_opacity; e->boxsizing = my_boxsizing;
 
          
         e->sh_dx = e->sh_dy = e->sh_blur = 0; e->sh_col = 0; e->sh_inset = 0;
@@ -1233,6 +1353,10 @@ int mh_parse(const char *html, MhEl *out, int max, char *title_out, int title_ma
             in->size = asize;
             in->form = cur_form;
             e->inp = g_mh_input_n++;
+            /* hidden inputs must not render */
+            if ((in->type[0]=='h'||in->type[0]=='H') && (in->type[1]=='i'||in->type[1]=='I') && (in->type[2]=='d'||in->type[2]=='D') && (in->type[3]=='d'||in->type[3]=='D') && (in->type[4]=='e'||in->type[4]=='E') && (in->type[5]=='n'||in->type[5]=='N')) {
+                e->display = 0;
+            }
         }
         if (t == MH_FORM && g_mh_form_n < MH_FORM_MAX) {
             MhForm *fm = &g_mh_forms[g_mh_form_n];

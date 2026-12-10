@@ -50,7 +50,7 @@
 #define JS_NUM_MAX    9223372036854LL    /* 9.2e12, the scaled int64 limit */
 
  
-#define MYST_JS_ARENA_MAX   (2u * 1024 * 1024)
+#define MYST_JS_ARENA_MAX   (4u * 1024 * 1024)
 #define MYST_JS_MAX_SRC     (256 * 1024)
 #define MYST_JS_DEPTH_MAX   96           
 #define MYST_JS_STEPS_MAX   20000000    

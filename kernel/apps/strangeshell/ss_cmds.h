@@ -10,5 +10,9 @@ void ss_run_command(const char *line);
 
  
 const char *ss_cwd(void);
+int ss_complete(const char *prefix, char *out, int outmax);
+int ss_match_count(const char *prefix);
+const char *ss_cmd_name(int idx);
+int ss_cmd_count(void);
 
 #endif

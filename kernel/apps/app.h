@@ -38,6 +38,9 @@ typedef struct App {
     void (*mouse)(struct Window *w, int mx, int my, int kind);
      
     void (*wheel)(struct Window *w, int dy, int dx);
+    /* app-owned right-click menu: called instead of mouse(WM_MOUSE_RIGHT)
+     * when set. `mx,my` are window-content relative. */
+    void (*context_menu)(struct Window *w, int mx, int my);
 } App;
 
 typedef struct Window {
@@ -46,6 +49,7 @@ typedef struct Window {
     void       *state;
     int         focused;
     int         minimized;
+    char        title[64];
 } Window;
 
 const App *app_find(const char *name);
@@ -58,6 +62,7 @@ int  app_handoff_take(char *dst, int max);
 
 extern const App app_strangeshell;
 extern const App app_settings;
+extern const App app_lemumgr;
 extern const App app_layermgr;
 extern const App app_editor;
 extern const App app_files;

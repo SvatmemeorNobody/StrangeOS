@@ -94,6 +94,30 @@ typedef struct {
      
     int   cell_x;
     int   cell_w;
+
+    /* modern layout */
+    int   pos;      /* 0 static,1 relative,2 absolute,3 fixed,4 sticky */
+    int   justify;  /* 0 start,1 center,2 end,3 space-between,4 space-around */
+    int   aitems;   /* 0 stretch/start,1 center,2 end */
+    int   flexdir;  /* 0 row,1 column */
+    int   gap;
+    int   top_px;
+    int   left_px;
+    int   right_px;
+    int   bottom_px;
+
+    /* more modern layout (0.35) */
+    int   maxw;           /* max-width px, 0 = none */
+    int   minh;           /* min-height px, 0 = none */
+    int   minw;           /* min-width px, 0 = none */
+    int   grow;           /* flex-grow (0..100) */
+    int   shrink;         /* flex-shrink */
+    int   basis;          /* flex-basis px, 0 = auto */
+    int   grid_cols;      /* grid-template-columns count (repeat N or auto) */
+    int   rowgap;         /* row-gap px */
+    int   colgap;         /* column-gap px */
+    int   opacity;        /* 0..100, 100 = opaque */
+    int   boxsizing;      /* 0 content-box, 1 border-box */
 } MhEl;
 
 /* ---- the input table ----
