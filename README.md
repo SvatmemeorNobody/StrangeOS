@@ -32,7 +32,7 @@ Useful targets/checks from the full dev environment:
 ```bash
 make clean check
 ```
-
+(if it fails to build please download the release they are guaranteed to work with the makefile configs)
 ## Running
 
 StrangeOS is usually tested under QEMU/OVMF. A normal local run uses OVMF firmware and the generated disk image.
