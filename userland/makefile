@@ -75,15 +75,13 @@ zeta.o: zeta.c lib/libstrange.h
 # rebuilds the kernel app and leaves mysti.self holding the old one.
 mysti.o: mysti.c lib/libstrange.h ../kernel/apps/mysti/mysti_html.c \
         ../kernel/apps/mysti/mysti_css.c \
-        ../kernel/apps/mysti/mysti_html.h ../kernel/apps/mysti/mysti_css.h \
-        ../kernel/lib/font/font8x8.c
+        ../kernel/apps/mysti/mysti_html.h ../kernel/apps/mysti/mysti_css.h
 
-# imgview.c carries the 8x8 font as an @@FONT@@ marker, spliced from the kernel's
-# own table by tools/genfont.py. Named as a prerequisite so editing the font
-# rebuilds the program -- this makefile tracks no header dependencies, and a
-# regenerated table nobody depends on is a table that goes stale silently.
-imgview.c: ../kernel/lib/font/font8x8.c tools/genfont.py
-	python3 tools/genfont.py ../kernel/lib/font/font8x8.c $@
+# imgview.c carries the 8x8 font table inline (95 glyphs committed in the file).
+# The old rule regenerated it from an @@FONT@@ marker via tools/genfont.py, but
+# the checked-in source has no marker -- so any touch of font8x8.c broke the
+# build with "genfont: no @@FONT@@ marker". No generation step is needed: the
+# font is part of the source now, and imgview.o is built by the rules above.
 
 # ---- a shared object, and a .self that carries one -------------------
 #
