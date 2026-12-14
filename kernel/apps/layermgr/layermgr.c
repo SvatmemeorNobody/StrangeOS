@@ -141,7 +141,7 @@ static void lm_draw(Window *w, int cx, int cy, int cw, int ch) {
     gfx_draw_string_scaled("Layer Manager", cx + pad, y, 2, T->win_text);
     gfx_draw_string("Layers  |  LEmu  |  ELF", cx + pad, y + 24, T->win_text_dim);
     if (sysconf_show_version())
-        gfx_draw_string("StrangeOS 0.34", cx + cw - pad - 13 * 8, y + 4, T->win_text_dim);
+        gfx_draw_string("StrangeOS 0.4", cx + cw - pad - 13 * 8, y + 4, T->win_text_dim);
 
     y += 44;
     gfx_fill_rounded_rect(cx + pad, y, cw - pad * 2, 28, 6, T->panel_bg);

@@ -8,10 +8,15 @@
 #include "../lib/sysconfig/sysconf.h"
 #include "self.h"
 #include "../lib/x11/x11.h"
+
+extern int self_exec_loaded(UINT64 entry, UINT64 img_base, UINT64 img_limit, UINT64 stk_base, UINT64 stk_limit, int argc_hint);
+extern void x11_set_blocking(int on);
+extern void x11_reset(void);
 #include "../sched/thread.h"
 
 extern Fat32 *g_root_fs;
 extern void self_syscall_entry(void);
+extern void self_lemu_set_exe(const char *p);
 
 static volatile int g_lemu_running = 0;
 int lemu_is_running(void){ return g_lemu_running; }
@@ -73,6 +78,96 @@ static void lemu_thread(void *arg){
     g_lemu_running = 0;
 }
 
+#define PT_DYNAMIC 2
+#define DT_RELA 7
+#define DT_RELASZ 8
+#define DT_RELAENT 9
+#define DT_RELR 36
+#define DT_RELRSZ 35
+#define DT_RELRENT 37
+#define R_X86_64_RELATIVE 8
+#define R_X86_64_IRELATIVE 37
+
+static void lemu_apply_relocs(UINT8 *buf, UINT32 sz, UINT64 base) {
+    if (!buf || sz < sizeof(Elf64_Ehdr)) return;
+    Elf64_Ehdr *eh = (Elf64_Ehdr*)buf;
+    if (eh->e_phoff + (UINT64)eh->e_phnum * eh->e_phentsize > sz) return;
+    Elf64_Phdr *phdr = (Elf64_Phdr*)(buf + eh->e_phoff);
+    UINT64 rela=0, relasz=0, relaent=24, relr=0, relrsz=0, relrent=8;
+    for (int i=0;i<eh->e_phnum;i++){
+        Elf64_Phdr *ph = &phdr[i];
+        if (ph->p_type != PT_DYNAMIC) continue;
+        UINT64 off = ph->p_offset;
+        UINT64 dsz = ph->p_filesz;
+        if (off + dsz > sz) break;
+        for (UINT64 o=0; o+16 <= dsz; o+=16) {
+            UINT64 tag = *(UINT64*)(buf + off + o);
+            UINT64 val = *(UINT64*)(buf + off + o + 8);
+            if (tag == DT_RELA) rela = val;
+            else if (tag == DT_RELASZ) relasz = val;
+            else if (tag == DT_RELAENT) relaent = val;
+            else if (tag == DT_RELR) relr = val;
+            else if (tag == DT_RELRSZ) relrsz = val;
+            else if (tag == DT_RELRENT) relrent = val;
+            else if (tag == 0) break;
+        }
+    }
+    /* RELA */
+    if (rela && relasz && relaent) {
+        /* find file offset for rela vaddr */
+        UINT64 rela_off = 0;
+        for (int i=0;i<eh->e_phnum;i++){
+            Elf64_Phdr *ph=&phdr[i]; if(ph->p_type!=PT_LOAD) continue;
+            if (rela >= ph->p_vaddr && rela < ph->p_vaddr + ph->p_filesz) { rela_off = ph->p_offset + (rela - ph->p_vaddr); break; }
+        }
+        if (rela_off && rela_off + relasz <= sz) {
+            for (UINT64 o=0; o + relaent <= relasz; o += relaent) {
+                UINT64 *r = (UINT64*)(buf + rela_off + o);
+                UINT64 r_offset = r[0];
+                UINT64 r_info = r[1];
+                UINT64 r_addend = r[2];
+                UINT32 r_type = (UINT32)(r_info & 0xffffffffu);
+                UINT64 *where = (UINT64*)(UINTN)(base + r_offset);
+                if (r_type == R_X86_64_RELATIVE) {
+                    *where = base + r_addend;
+                } else if (r_type == R_X86_64_IRELATIVE) {
+                    UINT64 (*fn)(void) = (UINT64 (*)(void))(UINTN)(base + r_addend);
+                    *where = fn();
+                }
+            }
+        }
+    }
+    /* RELR */
+    if (relr && relrsz && relrent) {
+        UINT64 relr_off = 0;
+        for (int i=0;i<eh->e_phnum;i++){
+            Elf64_Phdr *ph=&phdr[i]; if(ph->p_type!=PT_LOAD) continue;
+            if (relr >= ph->p_vaddr && relr < ph->p_vaddr + ph->p_filesz) { relr_off = ph->p_offset + (relr - ph->p_vaddr); break; }
+        }
+        if (relr_off && relr_off + relrsz <= sz) {
+            UINT64 where_addr = 0;
+            UINTN count = (UINTN)(relrsz / relrent);
+            for (UINTN i=0;i<count;i++){
+                UINT64 entry = *(UINT64*)(buf + relr_off + i*relrent);
+                if ((entry & 1) == 0) {
+                    where_addr = base + entry;
+                    *(UINT64*)(UINTN)where_addr += base;
+                    where_addr += 8;
+                } else {
+                    UINT64 bitmap = entry >> 1;
+                    for (int bit=0; bit<63; bit++, bitmap >>= 1) {
+                        if (bitmap & 1) {
+                            UINT64 *w = (UINT64*)(UINTN)(where_addr + (UINT64)bit * 8);
+                            *w += base;
+                        }
+                    }
+                    where_addr += 63 * 8;
+                }
+            }
+        }
+    }
+}
+
 static int path_starts(const char *p, const char *pre) {
     while (*pre) { if (!*p) return 0; char a=*p++, b=*pre++; if(a>='a'&&a<='z') a-=32; if(b>='a'&&b<='z') b-=32; if(a!=b) return 0; }
     return 1;
@@ -81,7 +176,6 @@ static int path_starts(const char *p, const char *pre) {
 static UINT8 *lemu_read_file(const char *path, UINT32 *out_sz, char *leaf_out, int leafsz) {
     if (out_sz) *out_sz = 0;
     if (leaf_out && leafsz>0) leaf_out[0]=0;
-    dbg("lemu: read_file "); dbg(path?path:"(null)"); dbg("\n");
     if (!g_root_fs) { dbg("lemu: no fs\n"); return 0; }
     UINT32 dir = g_root_fs->root_cluster;
     const char *name = path;
@@ -186,6 +280,86 @@ static int lemu_load_elf(UINT8 *buf, UINTN rd, UINT64 base_bias, UINT64 *out_ent
     return 0;
 }
 
+typedef struct { UINT64 d_tag; UINT64 d_val; } Elf64_Dyn;
+#define DT_NULL    0
+#define DT_NEEDED  1
+#define DT_STRTAB  5
+#define DT_STRSZ   10
+
+int lemu_scan_needed(const char *path, char (*out)[64], int max, char *interp, int interp_sz)
+{
+    if (interp && interp_sz > 0) interp[0] = 0;
+    if (out && max > 0) out[0][0] = 0;
+    if (!path || !*path) return -1;
+    UINT32 sz = 0;
+    UINT8 *buf = lemu_read_file(path, &sz, 0, 0);
+    if (!buf || sz < sizeof(Elf64_Ehdr)) { if (buf) kfree(buf); return -1; }
+    Elf64_Ehdr *eh = (Elf64_Ehdr *)buf;
+    if (!(eh->e_ident[0]==0x7f && eh->e_ident[1]=='E' && eh->e_ident[2]=='L' && eh->e_ident[3]=='F') || eh->e_ident[4]!=2 || eh->e_machine!=EM_X86_64) { kfree(buf); return -1; }
+    if (eh->e_phoff + (UINT64)eh->e_phnum * eh->e_phentsize > sz) { kfree(buf); return -1; }
+
+    /* PT_INTERP */
+    for (UINT16 i = 0; i < eh->e_phnum; i++) {
+        Elf64_Phdr *ph = (Elf64_Phdr *)(buf + eh->e_phoff + (UINT64)i * eh->e_phentsize);
+        if (ph->p_type == PT_INTERP && interp && interp_sz > 0) {
+            int n = (int)ph->p_filesz; if (n > interp_sz - 1) n = interp_sz - 1;
+            if (n > 0 && ph->p_offset + (UINT64)n <= sz) {
+                for (int k=0;k<n;k++){ interp[k]=(char)buf[ph->p_offset+k]; if(interp[k]==0){n=k;break;} }
+                interp[n]=0;
+            }
+        }
+    }
+
+    /* find PT_DYNAMIC and map via PT_LOAD */
+    UINT64 dyn_off=0, dyn_sz=0; int has_dyn=0;
+    for (UINT16 i = 0; i < eh->e_phnum; i++) {
+        Elf64_Phdr *ph = (Elf64_Phdr *)(buf + eh->e_phoff + (UINT64)i * eh->e_phentsize);
+        if (ph->p_type == 2 /* PT_DYNAMIC */) { has_dyn=1; dyn_off=ph->p_offset; dyn_sz=ph->p_filesz; break; }
+    }
+    int count = 0;
+    if (!has_dyn || dyn_sz < sizeof(Elf64_Dyn)) { kfree(buf); return 0; }
+
+    /* locate STRTAB/STRSZ */
+    UINT64 strtab_va=0, strsz=0; int has_strtab=0;
+    for (UINT64 off = dyn_off; off + sizeof(Elf64_Dyn) <= dyn_off + dyn_sz && off + sizeof(Elf64_Dyn) <= sz; off += sizeof(Elf64_Dyn)) {
+        Elf64_Dyn *d = (Elf64_Dyn *)(buf + off);
+        if (d->d_tag == DT_NULL) break;
+        if (d->d_tag == DT_STRTAB) { strtab_va = d->d_val; has_strtab=1; }
+        if (d->d_tag == DT_STRSZ) strsz = d->d_val;
+    }
+    if (!has_strtab || strsz == 0) { kfree(buf); return 0; }
+
+    /* map strtab VA -> file offset via PT_LOAD */
+    UINT64 strtab_off = 0; int found_str = 0;
+    for (UINT16 i = 0; i < eh->e_phnum; i++) {
+        Elf64_Phdr *ph = (Elf64_Phdr *)(buf + eh->e_phoff + (UINT64)i * eh->e_phentsize);
+        if (ph->p_type != PT_LOAD) continue;
+        UINT64 va = ph->p_vaddr;
+        UINT64 vend = va + ph->p_filesz;
+        if (strtab_va >= va && strtab_va < vend) { strtab_off = ph->p_offset + (strtab_va - va); found_str = 1; break; }
+    }
+    if (!found_str || strtab_off >= sz) { kfree(buf); return 0; }
+    if (strtab_off + strsz > sz) strsz = sz - strtab_off;
+
+    for (UINT64 off = dyn_off; off + sizeof(Elf64_Dyn) <= dyn_off + dyn_sz && off + sizeof(Elf64_Dyn) <= sz; off += sizeof(Elf64_Dyn)) {
+        Elf64_Dyn *d = (Elf64_Dyn *)(buf + off);
+        if (d->d_tag == DT_NULL) break;
+        if (d->d_tag == DT_NEEDED) {
+            UINT64 so = strtab_off + d->d_val;
+            if (so >= strtab_off + strsz || so >= sz) continue;
+            if (count < max && out) {
+                int n=0; while (so + (UINT64)n < strtab_off + strsz && so + (UINT64)n < sz && n < 63) {
+                    char c = (char)buf[so + (UINT64)n]; if (!c) break; out[count][n++] = c;
+                }
+                out[count][n]=0;
+                if (n > 0) count++;
+            } else if (count < max) count++;
+        }
+    }
+    kfree(buf);
+    return count;
+}
+
 static int lemu_path_allowed(const char *path) {
     /* conservative: disallow empty and obvious kernel paths */
     if (!path || !*path) return 0;
@@ -197,16 +371,16 @@ int lemu_run_args(const char *path, int argc, const char **argv) {
     if (!path || !*path) return -1;
     if (!g_root_fs) { dbg("lemu: no fs\n"); return -1; }
     char remap[160];
-    int mode = sysconf_lemu_mode();
+    int mode = 2;
     const char *orig_path = path;
-    if (mode == LEMU_MODE_OFF) {
+    if (mode == 0) {
         if (!lemu_path_allowed(path)) { dbg("lemu: protected path\n"); return -1; }
     }
 
     char last[64]; last[0]=0;
     UINT32 sz = 0;
     UINT8 *buf = lemu_read_file(path, &sz, last, sizeof(last));
-    if (!buf && (mode == LEMU_MODE_FULL || mode == LEMU_MODE_SANDBOX) && !path_starts(path, "/LAYERS/LEMU/")) {
+    if (!buf && (mode == 2 || mode == 1) && !path_starts(path, "/LAYERS/LEMU/")) {
         /* try mapped into /LAYERS/LEMU */
         const char *p = path; while (*p == '/') p++;
         int i=0; const char *pre="/LAYERS/LEMU/"; while(pre[i]&&i<159){remap[i]=pre[i];i++;}
@@ -214,7 +388,7 @@ int lemu_run_args(const char *path, int argc, const char **argv) {
         path = remap;
         buf = lemu_read_file(path, &sz, last, sizeof(last));
     }
-    if (!buf && mode == LEMU_MODE_SANDBOX) {
+    if (!buf && mode == 1) {
         /* sandbox: also try leaf name under /LAYERS/LEMU */
         const char *leaf = orig_path;
         for (const char *q=orig_path; *q; q++) if (*q=='/') leaf=q+1;
@@ -248,7 +422,7 @@ int lemu_run_args(const char *path, int argc, const char **argv) {
         /* dynamic ELF: load interpreter from /LAYERS/LEMU when in FULL/SANDBOX */
         char ipath[160]; ipath[0]=0;
         const char *ip = interp;
-        if (mode == LEMU_MODE_FULL || mode == LEMU_MODE_SANDBOX) {
+        if (mode == 2 || mode == 1) {
             const char *pfx = "/LAYERS/LEMU"; int i=0; while(pfx[i] && i<150){ipath[i]=pfx[i]; i++;}
             const char *q = ip; while(*q=='/') q++; if(i<159) ipath[i++]='/'; while(*q && i<159) ipath[i++]=*q++; ipath[i]=0;
             ip = ipath;
@@ -259,6 +433,7 @@ int lemu_run_args(const char *path, int argc, const char **argv) {
         UINT64 ientry=0, ilo=~0ULL, ihi=0, iphdr=0; UINT16 iphent=0, iphnum=0;
         interp_base = 0x30000000ULL;
         int irc = lemu_load_elf(ibuf, isz, interp_base, &ientry, &ilo, &ihi, &iphdr, &iphent, &iphnum, 0, 0);
+        /* Interpreter self-relocates; don't pre-apply. */
         kfree(ibuf);
         if (irc != 0) { kfree(buf); dbg("lemu: interpreter load failed\n"); return -1; }
         entry = ientry;
@@ -266,6 +441,7 @@ int lemu_run_args(const char *path, int argc, const char **argv) {
         if (ihi > hi) hi = ihi;
         /* keep main_entry/main_phdr for auxv */
     }
+    /* Main program is relocated by the interpreter; don't pre-apply. */
     kfree(buf);
 
     if (lo == ~0ULL) { dbg("lemu: no PT_LOAD\n"); return -1; }
@@ -314,10 +490,11 @@ int lemu_run_args(const char *path, int argc, const char **argv) {
             arg_ptrs[i]=top;
         }
         top &= ~0xFULL;
-        /* auxv */
-        UINT64 words = (UINT64)(1 + ac + 1 + ec + 1 + 2*10);
+        /* auxv (keep words count in sync with entries below) */
+        UINT64 words = (UINT64)(1 + ac + 1 + ec + 1 + 2*16 + 2); /* +2 for 16-byte random */
         UINT64 sp = top - words * 8;
-        sp &= ~0xFULL;
+        sp &= ~0xFULL;   /* 16-byte aligned: this becomes the user RSP at _start */
+
         UINT64 *st = (UINT64 *)(UINTN)sp;
         int k=0;
         st[k++] = (UINT64)ac;
@@ -325,6 +502,11 @@ int lemu_run_args(const char *path, int argc, const char **argv) {
         st[k++] = 0; /* argv NULL */
         for (int i=0;i<ec;i++) st[k++] = env_ptrs[i];
         st[k++] = 0; /* envp NULL */
+        /* 16 bytes for AT_RANDOM */
+        UINT64 rand_off = (UINT64)k;
+        st[k++] = 0x243F6A8885A308D3ULL;
+        st[k++] = 0x13198A2E03707344ULL;
+        UINT64 random_ptr = (UINT64)(UINTN)&st[rand_off];
         /* auxv */
         st[k++] = 3;  st[k++] = main_phdr;   /* AT_PHDR */
         st[k++] = 4;  st[k++] = main_phent;  /* AT_PHENT */
@@ -334,12 +516,19 @@ int lemu_run_args(const char *path, int argc, const char **argv) {
         st[k++] = 7;  st[k++] = interp_base; /* AT_BASE */
         st[k++] = 11; st[k++] = 0;           /* AT_UID */
         st[k++] = 12; st[k++] = 0;           /* AT_EUID */
-        st[k++] = 25; st[k++] = arg_ptrs[0]; /* AT_RANDOM placeholder */
+        st[k++] = 13; st[k++] = 0;           /* AT_GID */
+        st[k++] = 14; st[k++] = 0;           /* AT_EGID */
+        st[k++] = 17; st[k++] = 100;         /* AT_CLKTCK */
+        st[k++] = 23; st[k++] = 0;           /* AT_SECURE */
+        st[k++] = 25; st[k++] = random_ptr;  /* AT_RANDOM */
+        st[k++] = 16; st[k++] = 0;           /* AT_HWCAP (0 = no AVX, safe) */
+        st[k++] = 26; st[k++] = 0;           /* AT_HWCAP2 */
         st[k++] = 0;  st[k++] = 0;           /* AT_NULL */
         stk_limit = sp;
     }
 
     dbg("lemu: exec "); dbg(last); dbg("\n");
+    self_lemu_set_exe(orig_path ? orig_path : (last[0]?last:"/LAYERS/LEMU/ELF"));
     g_lemu_running = 1;
     scopy(g_lemu_ctx.name, last[0]?last:"elf", 64);
     g_lemu_ctx.entry = entry; g_lemu_ctx.lo = lo; g_lemu_ctx.hi = hi;

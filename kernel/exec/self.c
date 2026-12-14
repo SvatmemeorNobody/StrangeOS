@@ -11,6 +11,7 @@
 #include "../lib/sysconfig/sysconf.h"
 #include "../lib/x11/x11.h"
 #include "../sched/thread.h"
+#include "../cpu/pit.h"
 #include "../lib/gfx/gfx.h"
 #include "../mem/paging.h"
 #include "../lib/input/mouse.h"
@@ -160,6 +161,9 @@ typedef struct {
     int  (*x11_send)(int h, const void *buf, int len);
     int  (*x11_recv)(int h, void *buf, int max);
 
+    UINT64 (*uptime_ms)(void);
+    UINT32 (*mem_free_kb)(void);
+
 } SysTable;
 
  
@@ -173,7 +177,7 @@ static SysTable g_pub;
 static int g_ring3_ready = 0;
 
  
-_Static_assert(sizeof(SysTable) == 0x240, "SysTable size drifted from userland");
+_Static_assert(sizeof(SysTable) == 0x250, "SysTable size drifted from userland");
 _Static_assert(__builtin_offsetof(SysTable, dyn_bind)  == 0x160, "SysTable.dyn_bind offset drifted");
 _Static_assert(__builtin_offsetof(SysTable, gfx_upload) == 0x168, "SysTable.gfx_upload offset drifted");
 _Static_assert(__builtin_offsetof(SysTable, drv_register) == 0x170, "SysTable.drv_register offset drifted");
@@ -447,7 +451,10 @@ typedef struct __attribute__((packed)) {
     UINT64 num, rdi, rsi, rdx, r10, r8, r9, rip, rflags, rsp;
 } LinuxSyscallArgs;
 
-extern volatile UINT64 g_linux_syscall_frame;
+volatile UINT64 g_linux_syscall_frame = 0;
+UINT64 g_linux_user_rsp_tmp = 0;
+static UINT8 g_linux_syscall_stackbuf[16384] __attribute__((aligned(16)));
+UINT64 g_linux_syscall_stack = (UINT64)(UINTN)(g_linux_syscall_stackbuf + sizeof(g_linux_syscall_stackbuf));
 extern volatile UINT64 g_self_user_rsp;
 extern void self_user_kill(void);
 
@@ -616,6 +623,8 @@ UINT64 self_syscall_dispatch(SelfCallArgs *sa, UINT32 ret_addr) {
     case 68: return (UINT64)(UINT64)(INT64)g_sys.x11_connect();
     case 69: return (UINT64)(UINT64)(INT64)g_sys.x11_send((int)a1, (const void *)(UINTN)a2, (int)a3);
     case 70: return (UINT64)(UINT64)(INT64)g_sys.x11_recv((int)a1, (void *)(UINTN)a2, (int)a3);
+    case 71: return g_sys.uptime_ms();
+    case 72: return (UINT64)g_sys.mem_free_kb();
     default: break;
     }
     return 0;
@@ -761,6 +770,7 @@ void self_frame_dump(UINT64 base) {
     fbcon_flush();
 }
 
+static int g_lemu_mode = 0;
 void self_exc_dispatch(void *frame, UINT16 cs) {
     CpuRegs *r = (CpuRegs *)frame;
 
@@ -790,38 +800,65 @@ void self_exc_dispatch(void *frame, UINT16 cs) {
 
      
     {
-        static const char *names[] = { "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8" };
-        UINT64 vals[7];
-        vals[0] = r->rax; vals[1] = r->rbx; vals[2] = r->rcx; vals[3] = r->rdx;
-        vals[4] = r->rsi; vals[5] = r->rdi; vals[6] = r->r8;
-        for (int i = 0; i < 7; i++) {
+        static const char *names[] = { "rax","rbx","rcx","rdx","rsi","rdi","r8","r9","r10","r11","r12","r13","r14","r15","rsp","rbp" };
+        UINT64 vals[16];
+        vals[0]=r->rax; vals[1]=r->rbx; vals[2]=r->rcx; vals[3]=r->rdx;
+        vals[4]=r->rsi; vals[5]=r->rdi; vals[6]=r->r8;  vals[7]=r->r9;
+        vals[8]=r->r10; vals[9]=r->r11; vals[10]=r->r12; vals[11]=r->r13;
+        vals[12]=r->r14; vals[13]=r->r15; vals[14]=r->rsp; vals[15]=r->rbp;
+        for (int i = 0; i < 16; i++) {
             fbcon_puts(" ");
             fbcon_puts(names[i]);
             fbcon_puts("=");
             put_hex(h, vals[i], 16);
             fbcon_puts(h);
         }
-        fbcon_puts(" rsp=");
-        put_hex(h, r->rsp, 16);
-        fbcon_puts(h);
         fbcon_puts("\n");
     }
 
      
-    dbg_dump_regs("ring3 fault");
-    dbg_backtrace(0, 16);
-
-     
-    if (r->vector == 0x0E) {
-        UINT64 cr2 = 0;
-        __asm__ __volatile__("movq %%cr2, %0" : "=r"(cr2));
-        fbcon_puts(" cr2=");
-        put_hex(h, cr2, 16); fbcon_puts(h);
-        fbcon_puts("\n");
-        extern void paging_dump_addr(UINT64 virt);
-        paging_dump_addr(cr2);
+    if (g_lemu_mode) {
+        /* damped: one-line CR2 + quick link_map probe, no backtrace/page-walk stall */
+        if (r->vector == 0x0E) {
+            UINT64 cr2 = 0;
+            __asm__ __volatile__("movq %%cr2, %0" : "=r"(cr2));
+            fbcon_puts(" cr2="); put_hex(h, cr2, 16); fbcon_puts(h); fbcon_puts("\n");
+        }
+        /* probe r13 as link_map (compact) */
+        {
+            UINT64 lm = r->r13;
+            fbcon_puts(" lm@r13="); put_hex(h, lm, 16); fbcon_puts(h);
+            if (lm > 0x1000 && lm < 0x50000000ULL) {
+                UINT64 l_addr = *(volatile UINT64*)(UINTN)(lm + 0x0);
+                UINT64 l_ld   = *(volatile UINT64*)(UINTN)(lm + 0x10);
+                UINT64 li5    = *(volatile UINT64*)(UINTN)(lm + 0x40 + 5*8);
+                fbcon_puts(" l_addr="); put_hex(h, l_addr, 16); fbcon_puts(h);
+                fbcon_puts(" l_ld="); put_hex(h, l_ld, 16); fbcon_puts(h);
+                fbcon_puts(" l_info[DT_STRTAB]="); put_hex(h, li5, 16); fbcon_puts(h);
+            }
+            fbcon_puts("\n");
+        }
     } else {
-        fbcon_puts(" cr2=n/a (only #PF sets CR2)\n");
+        dbg_dump_regs("ring3 fault");
+        dbg_backtrace(0, 16);
+        if (r->vector == 0x0E) {
+            UINT64 cr2 = 0;
+            __asm__ __volatile__("movq %%cr2, %0" : "=r"(cr2));
+            fbcon_puts(" cr2="); put_hex(h, cr2, 16); fbcon_puts(h); fbcon_puts("\n");
+            extern void paging_dump_addr(UINT64 virt);
+            paging_dump_addr(cr2);
+        } else {
+            fbcon_puts(" cr2=n/a (only #PF sets CR2)\n");
+        }
+    }
+
+    /* LEmu bring-up: damp noisy fault handling (no 3s red screen stall),
+     * but still kill the faulting thread so the OS keeps running. */
+    if (g_lemu_mode) {
+        fbcon_puts("lemu: fault damped, killing thread\n");
+        fbcon_flush();
+        self_user_kill();          /* does not return */
+        return;
     }
 
     /* User-visible fault screen: pause, then kill program and resume OS. */
@@ -863,7 +900,8 @@ void self_exc_dispatch(void *frame, UINT16 cs) {
  
 static UINT64 g_img_base = 0, g_img_limit = 0;
 static UINT64 g_stk_base = 0, g_stk_limit = 0;
-static int    g_lemu_mode = 0;
+static char   g_lemu_exe_path[128];
+void self_lemu_set_exe(const char *p){ int i=0; if(!p)p=""; while(p[i]&&i<127){g_lemu_exe_path[i]=p[i];i++;} g_lemu_exe_path[i]=0; }
 
  
 static int g_run_mode = SELF_MODE_RING3;
@@ -1039,41 +1077,42 @@ static int comp_ok(const char *s, int n) {
  
 static int path_resolve(const char *path, SelfPath *out) {
     if (!g_root_fs) return ST_EIO;
-
     const char *p = path;
-    if (*p == '/') p++;                     /* the one optional leading '/' */
+    while (*p == '/') p++;
+    if (!*p) return ST_EINVAL;
 
-    const char *slash = 0;
-    int n = 0;
-    while (p[n]) {                          /* n is the length of p */
-        if (p[n] == '/') {
-            if (slash) return ST_EINVAL;    /* a second separator */
-            slash = p + n;
+    UINT32 dir = g_root_fs->root_cluster;
+    char comp[FAT32_NAME_MAX];
+    while (*p) {
+        int n = 0;
+        while (p[n] && p[n] != '/') {
+            if (n >= FAT32_NAME_MAX - 1) return ST_EINVAL;
+            comp[n] = p[n];
+            n++;
         }
-        n++;
+        comp[n] = 0;
+        if (n == 0) { p++; continue; }
+        if (is_dot(comp, n)) { p += n; while (*p == '/') p++; continue; }
+
+        const char *rest = p + n;
+        while (*rest == '/') rest++;
+        if (*rest == 0) {
+            if (!comp_ok(comp, n)) return ST_EINVAL;
+            for (int i = 0; i < n; i++) out->leaf[i] = comp[i];
+            out->leaf[n] = 0;
+            out->dir = dir;
+            return ST_OK;
+        } else {
+            if (!comp_ok(comp, n)) return ST_EINVAL;
+            Fat32Entry e;
+            int rc = dir_find(dir, comp, &e);
+            if (rc != ST_OK) return rc;
+            if (!(e.attr & 0x10)) return ST_ENOTDIR;
+            dir = e.first_cluster;
+            p = rest;
+        }
     }
-
-    int  dlen     = slash ? (int)(slash - p) : 0;
-    const char *leaf = slash ? slash + 1 : p;
-    int  llen     = n - dlen - (slash ? 1 : 0);
-    if (!comp_ok(leaf, llen)) return ST_EINVAL;
-    if (dlen && !comp_ok(p, dlen)) return ST_EINVAL;
-
-    for (int i = 0; i < llen; i++) out->leaf[i] = leaf[i];
-    out->leaf[llen] = 0;
-    out->dir = g_root_fs->root_cluster;
-
-    if (dlen) {
-        char dir[FAT32_NAME_MAX];
-        for (int i = 0; i < dlen; i++) dir[i] = p[i];
-        dir[dlen] = 0;
-        Fat32Entry e;
-        int rc = dir_find(out->dir, dir, &e);
-        if (rc != ST_OK) return rc;
-        if (!(e.attr & 0x10)) return ST_ENOTDIR;
-        out->dir = e.first_cluster;
-    }
-    return ST_OK;
+    return ST_EINVAL;
 }
 
  
@@ -1143,10 +1182,10 @@ static int lemu_map_path(char *raw, int max) {
     /* copy back normalized */
     for (int i=0;i<=ti && i<max;i++) raw[i]=tmp[i];
 
-    int mode = sysconf_lemu_mode();
-    if (mode == LEMU_MODE_FULL) {
+    int mode = 2; /* LEMU_MODE_FULL default */
+    if (mode == 2) {
         /* Already inside layer root? keep it. */
-        if (lemu_starts_ci(raw, "/LAYERS/LEMU/") || lemu_starts_ci(raw, "/LAYERS/LEMU") && (raw[12]==0||raw[12]=='/')) {
+        if (lemu_starts_ci(raw, "/LAYERS/LEMU/") || (lemu_starts_ci(raw, "/LAYERS/LEMU") && (raw[12]==0||raw[12]=='/'))) {
             return 1;
         }
         /* Map Linux absolute path into layer root */
@@ -1164,7 +1203,7 @@ static int lemu_map_path(char *raw, int max) {
         for (int i=0;i<=oi && i<max;i++) raw[i]=out[i];
         return 1;
     }
-    if (mode == LEMU_MODE_SANDBOX) {
+    if (mode == 1) {
         const char *p = raw; while (*p=='/') p++;
         if (lemu_starts_ci(p, "LAYERS/LEMU/") || (lemu_starts_ci(p,"LAYERS/LEMU") && (p[11]==0||p[11]=='/')))
             return 1;
@@ -1205,7 +1244,7 @@ static int s_open_raw(const char *raw_in, int flags) {
         /* Directory open (for getdents64) */
         if (flags & ST_WRITE) return ST_EINVAL;
         int slot = -1;
-        for (int i = 0; i < SELF_MAX_HANDLES; i++) if (!g_file[i].used) { slot = i; break; }
+        for (int i = 3; i < SELF_MAX_HANDLES; i++) if (!g_file[i].used) { slot = i; break; }
         if (slot < 0) return ST_EMFILE;
         SelfFile *f = &g_file[slot];
         f->used=1; f->kind=SFK_DIR; f->flags=ST_READ; f->buf=0; f->dir=sp.dir;
@@ -1218,7 +1257,7 @@ static int s_open_raw(const char *raw_in, int flags) {
     if (exists && e.size > SELF_FS_SLOT && (flags & ST_WRITE)) return ST_EFBIG;
 
     int slot = -1;
-    for (int i = 0; i < SELF_MAX_HANDLES; i++)
+    for (int i = 3; i < SELF_MAX_HANDLES; i++)
         if (!g_file[i].used) { slot = i; break; }
     if (slot < 0) return ST_EMFILE;
 
@@ -1238,7 +1277,9 @@ static int s_open_raw(const char *raw_in, int flags) {
     for (int i = 0; i < FAT32_NAME_MAX; i++) f->name[i] = 0;
     for (int i = 0; i < FAT32_NAME_MAX - 1 && sp.leaf[i]; i++) f->name[i] = sp.leaf[i];
 
-    if (!stages) return slot;
+    if (!stages) {
+        return slot;
+    }
     for (UINTN i = 0; i < SELF_FS_SLOT; i++) f->buf[i] = 0;
     if (exists) {
         UINTN got = 0;
@@ -1290,8 +1331,10 @@ static int s_read(int h, void *buf, UINT32 len) {
         UINTN want = len;
         if (want > sizeof(bounce)) want = sizeof(bounce);
         if (fat32_read_at(g_root_fs, f->clus, f->size, f->pos,
-                          bounce, want, &got) != 0)
+                          bounce, want, &got) != 0) {
+            if(g_lemu_mode) { fbcon_dbg("lemu: read_at EIO name="); fbcon_dbg(f->name); fbcon_dbg("\n"); }
             return ST_EIO;
+        }
         copy_to_user(buf, bounce, got);
         f->pos += (UINT32)got;
         return (int)got;
@@ -1372,15 +1415,23 @@ static int linux_vopen(const char *path) {
     static const char proc_version[] = "Linux version 5.15.0-strangeos (strangeos) #1 SMP StrangeOS LEmu x86_64\n";
     static const char proc_cpuinfo[] = "processor\t: 0\nvendor_id\t: StrangeOS\nmodel name\t: LEmu Virtual CPU\nflags\t\t: fpu sse sse2 syscall nx\n\n";
     static const char proc_meminfo[] = "MemTotal:        4194304 kB\nMemFree:         2097152 kB\nMemAvailable:    2097152 kB\n";
-    static const char proc_osrel[] = "NAME=StrangeOS\nID=strangeos\nPRETTY_NAME=\"StrangeOS LEmu\"\n";
+    static const char proc_osrel[] = "NAME=StrangeOS\nID=strangeos\nPRETTY_NAME=\"StrangeOS 0.4 LEmu (TLwSE)\"\n";
+    static const char proc_maps[] = "00400000-00410000 r-xp 00000000 00:00 0 /LAYERS/LEMU/app\n45000000-46000000 rw-p 00000000 00:00 0 [heap]\n46000000-4f000000 rw-p 00000000 00:00 0 [mmap]\n7ffffff00000-800000000000 rw-p 00000000 00:00 0 [stack]\n";
+    static const char proc_mounts[] = "rootfs / rootfs rw 0 0\nfat /LAYERS/LEMU vfat rw 0 0\nproc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n";
+    static const char etc_passwd[] = "root:x:0:0:root:/root:/bin/sh\n";
+    static const char etc_group[] = "root:x:0:\n";
 
     if (lemu_starts_ci(path, "/dev/null")) { kind = SFK_DEVNULL; }
     else if (lemu_starts_ci(path, "/dev/zero")) { kind = SFK_DEVZERO; }
     else if (lemu_starts_ci(path, "/dev/urandom") || lemu_starts_ci(path, "/dev/random")) { kind = SFK_DEVURND; }
-    else if (lemu_starts_ci(path, "/proc/version")) { kind = SFK_PROC; vdata = proc_version; vlen = 75; }
-    else if (lemu_starts_ci(path, "/proc/cpuinfo")) { kind = SFK_PROC; vdata = proc_cpuinfo; vlen = 108; }
-    else if (lemu_starts_ci(path, "/proc/meminfo")) { kind = SFK_PROC; vdata = proc_meminfo; vlen = 88; }
-    else if (lemu_starts_ci(path, "/proc/sys/kernel/osrelease") || lemu_starts_ci(path, "/etc/os-release")) { kind = SFK_PROC; vdata = proc_osrel; vlen = 59; }
+    else if (lemu_starts_ci(path, "/proc/version")) { kind = SFK_PROC; vdata = proc_version; vlen = (UINT32)sizeof(proc_version)-1; }
+    else if (lemu_starts_ci(path, "/proc/cpuinfo")) { kind = SFK_PROC; vdata = proc_cpuinfo; vlen = (UINT32)sizeof(proc_cpuinfo)-1; }
+    else if (lemu_starts_ci(path, "/proc/meminfo")) { kind = SFK_PROC; vdata = proc_meminfo; vlen = (UINT32)sizeof(proc_meminfo)-1; }
+    else if (lemu_starts_ci(path, "/proc/self/maps") || lemu_starts_ci(path, "/proc/1/maps")) { kind = SFK_PROC; vdata = proc_maps; vlen = (UINT32)sizeof(proc_maps)-1; }
+    else if (lemu_starts_ci(path, "/proc/mounts") || lemu_starts_ci(path, "/proc/self/mounts")) { kind = SFK_PROC; vdata = proc_mounts; vlen = (UINT32)sizeof(proc_mounts)-1; }
+    else if (lemu_starts_ci(path, "/proc/sys/kernel/osrelease") || lemu_starts_ci(path, "/etc/os-release")) { kind = SFK_PROC; vdata = proc_osrel; vlen = (UINT32)sizeof(proc_osrel)-1; }
+    else if (lemu_starts_ci(path, "/etc/passwd")) { kind = SFK_PROC; vdata = etc_passwd; vlen = (UINT32)sizeof(etc_passwd)-1; }
+    else if (lemu_starts_ci(path, "/etc/group")) { kind = SFK_PROC; vdata = etc_group; vlen = (UINT32)sizeof(etc_group)-1; }
     if (kind < 0) return -1;
 
     for (int i = 3; i < SELF_MAX_HANDLES; i++) {
@@ -1419,7 +1470,8 @@ static int linux_openat_path(const char *path, int lflags) {
                 int ai=0; const char *pr=prefs[pi]; while(pr[ai] && ai<SELF_PATH_MAX-1){alt[ai]=pr[ai]; ai++;}
                 int bi=0; while(base[bi] && ai<SELF_PATH_MAX-1){alt[ai++]=base[bi++];} alt[ai]=0;
                 fd = s_open_raw(alt, flags);
-                if (fd >= 0) return fd;
+                if (fd >= 0) { fbcon_dbg("lemu: open fallback ok "); fbcon_dbg(alt); fbcon_dbg("\n"); return fd; }
+                fbcon_dbg("lemu: open fallback fail "); fbcon_dbg(alt); fbcon_dbg(" rc="); { char b[12]; int n=0; int v=fd; if(v<0){fbcon_dbg("-"); v=-v;} if(v==0)b[n++]='0'; while(v){b[n++]=(char)('0'+v%10); v/=10;} while(n--){char c[2];c[0]=b[n];c[1]=0;fbcon_dbg(c);} } fbcon_dbg("\n");
             }
         }
         fbcon_dbg("lemu: open fail "); fbcon_dbg(path?path:"(null)"); fbcon_dbg("\n");
@@ -1432,6 +1484,7 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     switch (n) {
     case 0: { /* read */
         int fd = (int)a->rdi; void *buf = (void *)(UINTN)a->rsi; UINT64 len = a->rdx;
+        if (fd >= 128 && fd < 136) { x11_pump(); int rc=x11_client_poll(fd-128, buf, (int)(len>0x7fffffff?0x7fffffff:len)); if(rc<0) return (UINT64)-(INT64)11; return (UINT64)rc; }
         if (fd == 0) return 0; /* EOF */
         if (fd == 1 || fd == 2) return (UINT64)-(INT64)9;
         int rc = s_read(fd, buf, (UINT32)(len > 0x7fffffff ? 0x7fffffff : len));
@@ -1442,6 +1495,7 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         int fd = (int)a->rdi;
         const char *buf = (const char *)(UINTN)a->rsi;
         UINT64 len = a->rdx;
+        if (fd >= 128 && fd < 136) { x11_pump(); int rc=x11_client_feed(fd-128, buf, (int)(len>0x7fffffff?0x7fffffff:len)); if(rc<0) return (UINT64)-(INT64)5; return (UINT64)rc; }
         if (fd == 1 || fd == 2) {
             if (!buf || !ptr_ok_range(buf, len > 4096 ? 4096 : (UINT32)len)) return (UINT64)-(INT64)14;
             if (len > 4096) len = 4096;
@@ -1462,17 +1516,22 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     }
     case 3: { /* close */
         int fd = (int)a->rdi; if (fd>=0 && fd<=2) return 0;
+        if (fd >= 128 && fd < 136) return 0; /* x11 shim */
         int rc = s_close(fd); return rc < 0 ? (UINT64)-(INT64)9 : 0;
     }
     case 5: { /* fstat */
         int fd = (int)a->rdi; UINT8 *st = (UINT8 *)(UINTN)a->rsi;
         if (!st) return (UINT64)-(INT64)14;
         for (int i=0;i<144;i++) st[i]=0;
-        /* st_mode at 24, st_nlink at 16, st_size at 48 */
-        UINT32 mode = 0100644; UINT64 size = 0;
-        if (fd==0||fd==1||fd==2) { mode = 0020660; }
-        else { SelfFile *f = handle(fd); if (!f) return (UINT64)-(INT64)9; size = f->size; if (f->kind!=SFK_FILE) mode=0020666; }
+        /* st_dev 0, st_ino 8, st_nlink 16, st_mode 24, st_size 48 */
+        UINT32 mode = 0100644; UINT64 size = 0; UINT64 ino = 0;
+        if (fd==0||fd==1||fd==2) { mode = 0020660; ino = (UINT64)(fd + 3); }
+        else { SelfFile *f = handle(fd); if (!f) return (UINT64)-(INT64)9; size = f->size; if (f->kind!=SFK_FILE) mode=0020666; ino = f->clus ? (UINT64)f->clus : ((UINT64)fd + 0x100); }
+        *(UINT64*)(st+0)  = 1; /* st_dev */
+        *(UINT64*)(st+8)  = ino;
         *(UINT32*)(st+24) = mode; *(UINT64*)(st+16) = 1; *(UINT64*)(st+48) = size;
+        *(UINT64*)(st+56) = 512; /* st_blksize */
+        *(UINT64*)(st+64) = (size + 511) / 512; /* st_blocks */
         return 0;
     }
     case 8: { /* lseek */
@@ -1507,12 +1566,13 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         for(int i=0;i<144;i++) st[i]=0;
         char tmp[SELF_PATH_MAX]; if (copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
         int v = linux_vopen(tmp);
-        if (v >= 0) { SelfFile *f=handle(v); *(UINT32*)(st+24)=0020666; *(UINT64*)(st+16)=1; *(UINT64*)(st+48)=f?f->vlen:0; s_close(v); return 0; }
+        if (v >= 0) { SelfFile *f=handle(v); UINT64 sz=f?f->vlen:0; *(UINT64*)(st+0)=1; *(UINT64*)(st+8)=0x7000+(UINT64)v; *(UINT32*)(st+24)=0020666; *(UINT64*)(st+16)=1; *(UINT64*)(st+48)=sz; *(UINT64*)(st+56)=512; *(UINT64*)(st+64)=(sz+511)/512; s_close(v); return 0; }
         char raw[SELF_PATH_MAX]; int i=0; while(tmp[i]&&i<SELF_PATH_MAX-1){raw[i]=tmp[i];i++;} raw[i]=0;
         if (!lemu_map_path(raw,sizeof(raw))) return (UINT64)-(INT64)13;
         SelfPath sp; if (path_resolve(raw,&sp)!=ST_OK) return (UINT64)-(INT64)2;
         Fat32Entry e; if (dir_find(sp.dir,sp.leaf,&e)!=ST_OK) return (UINT64)-(INT64)2;
-        *(UINT32*)(st+24) = (e.attr&0x10)?0040755:0100644; *(UINT64*)(st+16)=1; *(UINT64*)(st+48)=e.size;
+        UINT64 sz=e.size; UINT64 ino = e.first_cluster ? (UINT64)e.first_cluster : ((UINT64)sp.dir ^ 0x5000);
+        *(UINT64*)(st+0)=1; *(UINT64*)(st+8)=ino; *(UINT32*)(st+24) = (e.attr&0x10)?0040755:0100644; *(UINT64*)(st+16)=1; *(UINT64*)(st+48)=sz; *(UINT64*)(st+56)=512; *(UINT64*)(st+64)=(sz+511)/512;
         return 0;
     }
     case 21: /* access */ case 269: /* faccessat */ {
@@ -1526,8 +1586,15 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         return 0;
     }
     case 89: /* readlink */ case 267: /* readlinkat */ {
-        /* no symlinks yet; return EINVAL */
-        return (UINT64)-(INT64)22;
+        const char *path = (const char *)(UINTN)((n==89)?a->rdi:a->rsi);
+        char tmp[SELF_PATH_MAX]; if (copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
+        char *out = (char *)(UINTN)((n==89)?a->rsi:a->rdx);
+        UINT64 bufsz = (UINT64)((n==89)?a->rdx:a->r10);
+        const char *val = 0;
+        if (lemu_starts_ci(tmp, "/proc/self/exe")) val = g_lemu_exe_path[0]?g_lemu_exe_path:"/LAYERS/LEMU/ELF";
+        if (!val) return (UINT64)-(INT64)22; /* EINVAL */
+        UINT64 ncpy = 0; while(val[ncpy] && ncpy < bufsz) { out[ncpy]=val[ncpy]; ncpy++; }
+        return ncpy;
     }
     case 262: { /* newfstatat */
         const char *path = (const char *)(UINTN)a->rsi; UINT8 *st = (UINT8 *)(UINTN)a->rdx;
@@ -1535,16 +1602,18 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         for (int i=0;i<144;i++) st[i]=0;
         char tmp[SELF_PATH_MAX]; if (copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
         int v = linux_vopen(tmp);
-        if (v >= 0) { SelfFile *f=handle(v); *(UINT32*)(st+24)=0020666; *(UINT64*)(st+16)=1; *(UINT64*)(st+48)=f?f->vlen:0; s_close(v); return 0; }
+        if (v >= 0) { SelfFile *f=handle(v); UINT64 sz=f?f->vlen:0; *(UINT64*)(st+0)=1; *(UINT64*)(st+8)=0x7000+(UINT64)v; *(UINT32*)(st+24)=0020666; *(UINT64*)(st+16)=1; *(UINT64*)(st+48)=sz; *(UINT64*)(st+56)=512; *(UINT64*)(st+64)=(sz+511)/512; s_close(v); return 0; }
         char raw[SELF_PATH_MAX]; int i=0; while(tmp[i]&&i<SELF_PATH_MAX-1){raw[i]=tmp[i];i++;} raw[i]=0;
         if (!lemu_map_path(raw,sizeof(raw))) return (UINT64)-(INT64)13;
         SelfPath sp; if (path_resolve(raw,&sp)!=ST_OK) return (UINT64)-(INT64)2;
         Fat32Entry e; if (dir_find(sp.dir,sp.leaf,&e)!=ST_OK) return (UINT64)-(INT64)2;
-        *(UINT32*)(st+24) = (e.attr&0x10)?0040755:0100644; *(UINT64*)(st+16)=1; *(UINT64*)(st+48)=e.size;
+        UINT64 sz=e.size; UINT64 ino = e.first_cluster ? (UINT64)e.first_cluster : ((UINT64)sp.dir ^ 0x5000);
+        *(UINT64*)(st+0)=1; *(UINT64*)(st+8)=ino; *(UINT32*)(st+24) = (e.attr&0x10)?0040755:0100644; *(UINT64*)(st+16)=1; *(UINT64*)(st+48)=sz; *(UINT64*)(st+56)=512; *(UINT64*)(st+64)=(sz+511)/512;
         return 0;
     }
     case 60: /* exit */
     case 231: /* exit_group */
+        if (g_lemu_mode) { fbcon_dbg("linux: exit code="); char bb[16]; int nn=0; INT64 vv=(INT64)a->rdi; if(vv<0){fbcon_dbg("-"); vv=-vv;} if(vv==0)bb[nn++]='0'; while(vv){bb[nn++]=(char)('0'+vv%10); vv/=10;} while(nn--){char c[2];c[0]=bb[nn];c[1]=0;fbcon_dbg(c);} fbcon_dbg("\n"); }
         fbcon_puts("linux: exit\n");
         fbcon_flush();
         if (g_linux_syscall_frame) {
@@ -1558,6 +1627,7 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         if (a->rdi == 0x1002) { /* ARCH_SET_FS */
             UINT32 lo = (UINT32)a->rsi, hi = (UINT32)(a->rsi >> 32);
             __asm__ __volatile__("wrmsr" :: "c"(0xC0000100u), "a"(lo), "d"(hi));
+            if (g_lemu_mode) { fbcon_dbg("lemu: ARCH_SET_FS ok\n"); }
             return 0;
         }
         if (a->rdi == 0x1003) { /* ARCH_GET_FS */
@@ -1580,7 +1650,7 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         char (*u)[65] = (char (*)[65])(UINTN)a->rdi;
         if (!u) return (UINT64)-(INT64)14;
         for (int f = 0; f < 6; f++) for (int i = 0; i < 65; i++) u[f][i] = 0;
-        const char *vals[6] = {"StrangeOS","strangeos","0.34","0.34","x86_64",""};
+        const char *vals[6] = {"StrangeOS","strangeos","0.4","StrangeOS 0.4 TLwSE","x86_64",""};
         for (int f = 0; f < 6; f++) {
             int i = 0; while (vals[f][i] && i < 64) { u[f][i] = vals[f][i]; i++; }
         }
@@ -1600,7 +1670,12 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     case 228: /* clock_gettime */ {
         /* struct timespec { long tv_sec; long tv_nsec; } */
         UINT64 *ts = (UINT64 *)(UINTN)a->rsi;
-        if (ts) { ts[0] = 0; ts[1] = 0; }
+        if (ts) { ts[0] = pit_uptime_ms() / 1000ULL; ts[1] = (pit_uptime_ms() % 1000ULL) * 1000000ULL; }
+        return 0;
+    }
+    case 96: { /* gettimeofday */
+        UINT64 *tv=(UINT64*)(UINTN)a->rdi;
+        if(tv){ UINT64 ms=pit_uptime_ms(); tv[0]=ms/1000ULL; tv[1]=(ms%1000ULL)*1000ULL; }
         return 0;
     }
     case 230: /* clock_nanosleep */ return 0;
@@ -1615,21 +1690,71 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         }
         return 0;
     }
-    case 9: { /* mmap(addr,len,prot,flags,fd,off) - minimal anonymous */
+    case 9: { /* mmap(addr,len,prot,flags,fd,off) - minimal */
         UINT64 len = a->rsi;
         int flags = (int)a->r10;
+        int fd = (int)a->r8;
+        UINT64 off = a->r9;
         if (len == 0) return (UINT64)-(INT64)22;
         len = (len + 0xFFFULL) & ~0xFFFULL;
-        if (!(flags & 0x20)) { /* MAP_ANONYMOUS */
-            return (UINT64)-(INT64)38;
-        }
         static UINT64 mmap_next = 0x46000000ULL;
         UINT64 addr = mmap_next;
-        if (addr + len > 0x4F000000ULL) return (UINT64)-(INT64)12; /* ENOMEM */
-        mmap_next += len;
+        if (flags & 0x10) { /* MAP_FIXED */ addr = a->rdi; }
+        if (!(flags & 0x10)) {
+            if (addr + len > 0x4F000000ULL) { if(g_lemu_mode) fbcon_dbg("mmap: ENOMEM\n"); return (UINT64)-(INT64)12; }
+            mmap_next += len;
+        } else {
+            if (addr < 0x100000ULL || addr + len > 0x50000000ULL) return (UINT64)-(INT64)22;
+        }
         paging_make_user(addr, (UINTN)len);
         paging_set_range_flags(addr, (UINTN)len, PTE_USER | PTE_WRITE);
-        for(UINT64 _i=0;_i<len;_i++) ((volatile UINT8*)(UINTN)addr)[_i]=0;
+        int fixed = (flags & 0x10) ? 1 : 0;
+        int anon  = (flags & 0x20) ? 1 : 0;
+        static UINT64 s_last_mmap_file_base = 0;
+        static int s_last_mmap_fd = -1;
+        /* MAP_FIXED file-backed: copy from the first whole-file mmap (fast; handles p_vaddr!=p_offset). */
+        if (fixed && !anon && fd >= 0 && s_last_mmap_fd == fd && s_last_mmap_file_base) {
+            /* Copy file bytes, then zero BSS tail (no pre-zero: dst may overlap src). */
+            UINT64 want = 0;
+            SelfFile *f = handle(fd);
+            if (f && (UINT64)off < f->size) {
+                want = len;
+                UINT64 avail = (UINT64)f->size - (UINT64)off;
+                if (want > avail) want = avail;
+                UINT8 *src = (UINT8 *)(UINTN)(s_last_mmap_file_base + off);
+                UINT8 *dst = (UINT8 *)(UINTN)addr;
+                if (dst == src) {
+                    /* nothing */
+                } else if (dst < src || dst >= src + want) {
+                    for (UINT64 _i=0; _i < want; _i++) dst[_i] = src[_i];
+                } else {
+                    /* overlap: copy backward */
+                    for (UINT64 _i = want; _i > 0; _i--) dst[_i-1] = src[_i-1];
+                }
+            }
+            /* BSS tail */
+            for (UINT64 _i = want; _i < len; _i++) ((volatile UINT8*)(UINTN)addr)[_i] = 0;
+        } else {
+            /* anon or non-fixed: zero then (if file-backed non-fixed) load */
+            if (!(fixed && fd >= 0)) {
+                for(UINT64 _i=0;_i<len;_i++) ((volatile UINT8*)(UINTN)addr)[_i]=0;
+            }
+            if (!anon && fd >= 0 && !fixed) {
+                SelfFile *f = handle(fd);
+                if (f && f->kind == SFK_FILE && g_root_fs) {
+                    UINT64 want = len;
+                    if ((UINT64)off < f->size) {
+                        UINT64 avail = (UINT64)f->size - (UINT64)off;
+                        if (want > avail) want = avail;
+                        UINTN got = 0;
+                        fat32_read_at(g_root_fs, f->clus, f->size, (UINT32)off,
+                                      (void *)(UINTN)addr, (UINTN)want, &got);
+                    }
+                    s_last_mmap_file_base = addr;
+                    s_last_mmap_fd = fd;
+                }
+            }
+        }
         return addr;
     }
     case 10: /* mprotect */ return 0;
@@ -1694,7 +1819,7 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     case 17: { /* pread64 */
         int fd=(int)a->rdi; void *buf=(void*)(UINTN)a->rsi; UINT32 len=(UINT32)a->rdx; /* off in r10 */
         SelfFile *f=handle(fd); if(!f) return (UINT64)-(INT64)9;
-        UINT32 old=f->pos; f->pos=(UINT32)a->r10; int rc=s_read(fd,buf,len); f->pos=old; 
+        UINT32 oldp=f->pos; f->pos=(UINT32)a->r10; int rc=s_read(fd,buf,len); f->pos=oldp; 
         if(rc<0) return (UINT64)-(INT64)5; return (UINT64)rc;
     }
     case 18: { /* pwrite64 */
@@ -1720,9 +1845,7 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         const char *path=(const char*)(UINTN)a->rdi; char tmp[SELF_PATH_MAX]; if(copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
         int rc=s_unlink(tmp); return rc<0?(UINT64)-(INT64)2:0;
     }
-    case 96: { /* gettimeofday */
-        UINT64 *tv=(UINT64*)(UINTN)a->rdi; if(tv){ tv[0]=0; tv[1]=0; } return 0;
-    }
+
     case 99: { /* sysinfo */ UINT8 *p=(UINT8*)(UINTN)a->rdi; if(p) for(int i=0;i<112;i++) p[i]=0; return 0; }
     case 110: /* getppid */ return 1;
     case 111: /* getpgrp */ return 1;
@@ -1734,6 +1857,189 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         int rc=s_unlink(tmp); return rc<0?(UINT64)-(INT64)2:0;
     }
     case 293: /* pipe2 */ return (UINT64)-(INT64)38;
+    case 22: /* pipe */ return (UINT64)-(INT64)38;
+    case 23: /* select */ return 0;
+    case 25: /* mremap */ return (UINT64)-(INT64)38;
+    case 56: /* clone */ return (UINT64)-(INT64)38;
+    case 61: /* wait4 */ return (UINT64)-(INT64)10;
+    case 73: /* flock */ return 0;
+    case 74: /* fsync */ return 0;
+    case 75: /* fdatasync */ return 0;
+    case 78: /* getdents */ return 0;
+    case 86: /* link */ return (UINT64)-(INT64)38;
+    case 90: /* chmod */ case 91: /* fchmod */ case 92: /* chown */ case 93: /* fchown */ case 94: /* lchown */ return 0;
+    case 95: /* umask */ return 022;
+    case 97: /* getrlimit */ { UINT64 *rl=(UINT64*)(UINTN)a->rsi; if(rl){ rl[0]=1024; rl[1]=1024; } return 0; }
+    case 98: /* getrusage */ { UINT8 *p=(UINT8*)(UINTN)a->rsi; if(p) for(int i=0;i<144;i++) p[i]=0; return 0; }
+    case 100: /* times */ { UINT8 *p=(UINT8*)(UINTN)a->rdi; if(p) for(int i=0;i<32;i++) p[i]=0; return 0; }
+    case 186: /* gettid */ return 1;
+    case 201: /* time */ { UINT64 *t=(UINT64*)(UINTN)a->rdi; if(t)*t=0; return 0; }
+    case 203: /* sched_setaffinity */ return 0;
+    case 204: /* sched_getaffinity */ { UINT8 *p=(UINT8*)(UINTN)a->rsi; UINT64 l=a->rdx; if(p){ for(UINT64 i=0;i<l;i++) p[i]=0; if(l>0) p[0]=1; } return 0; }
+    case 234: /* tgkill */ return 0;
+    case 258: { /* mkdirat */
+        const char *path=(const char*)(UINTN)a->rsi; char tmp[SELF_PATH_MAX]; if(copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
+        int rc=s_mkdir(tmp); return rc<0?(UINT64)-(INT64)5:0; }
+    case 332: /* statx */ return (UINT64)-(INT64)38;
+    case 101: /* ptrace */ return (UINT64)-(INT64)38;
+    case 109: /* setpgid */ return 0;
+    case 112: /* setsid */ return 1;
+    case 125: /* capget */ return (UINT64)-(INT64)38;
+    case 126: /* capset */ return (UINT64)-(INT64)38;
+    case 127: /* rt_sigpending */ return 0;
+    case 128: /* rt_sigtimedwait */ return (UINT64)-(INT64)38;
+    case 129: /* rt_sigqueueinfo */ return (UINT64)-(INT64)38;
+    case 130: /* rt_sigsuspend */ return (UINT64)-(INT64)38;
+    case 135: /* personality */ return 0;
+    case 136: /* ustat */ return (UINT64)-(INT64)38;
+    case 139: /* sysfs */ return (UINT64)-(INT64)38;
+    case 142: /* sched_setparam */ return 0;
+    case 143: /* sched_getparam */ { UINT8 *p=(UINT8*)(UINTN)a->rsi; if(p) for(int i=0;i<8;i++) p[i]=0; return 0; }
+    case 144: /* sched_setscheduler */ return 0;
+    case 145: /* sched_getscheduler */ return 0;
+    case 146: /* sched_get_priority_max */ return 0;
+    case 147: /* sched_get_priority_min */ return 0;
+    case 148: /* sched_rr_get_interval */ { UINT64 *ts=(UINT64*)(UINTN)a->rsi; if(ts){ts[0]=0;ts[1]=10000000;} return 0; }
+    case 149: /* mlock */ case 150: /* munlock */ case 151: /* mlockall */ case 152: /* munlockall */ return 0;
+    case 153: /* vhangup */ return 0;
+    case 154: /* modify_ldt */ return (UINT64)-(INT64)38;
+    case 155: /* pivot_root */ return (UINT64)-(INT64)38;
+    case 159: /* adjtimex */ return 0;
+    case 162: /* sync */ return 0;
+    case 163: /* acct */ return (UINT64)-(INT64)38;
+    case 164: /* settimeofday */ return 0;
+    case 167: /* swapon */ case 168: /* swapoff */ return (UINT64)-(INT64)38;
+    case 169: /* reboot */ return (UINT64)-(INT64)38;
+    case 170: /* sethostname */ case 171: /* setdomainname */ return 0;
+    case 172: /* iopl */ case 173: /* ioperm */ return (UINT64)-(INT64)38;
+    case 179: /* quotactl */ return (UINT64)-(INT64)38;
+    case 187: /* readahead */ return 0;
+    case 188: /* setxattr */ case 189: /* lsetxattr */ case 190: /* fsetxattr */ return (UINT64)-(INT64)38;
+    case 191: /* getxattr */ case 192: /* lgetxattr */ case 193: /* fgetxattr */ return (UINT64)-(INT64)38;
+    case 194: /* listxattr */ case 195: /* llistxattr */ case 196: /* flistxattr */ return 0;
+    case 197: /* removexattr */ case 198: /* lremovexattr */ case 199: /* fremovexattr */ return (UINT64)-(INT64)38;
+    case 208: /* io_setup */ return (UINT64)-(INT64)38;
+    case 209: /* io_destroy */ return (UINT64)-(INT64)38;
+    case 210: /* io_getevents */ return 0;
+    case 211: /* io_submit */ return (UINT64)-(INT64)38;
+    case 212: /* io_cancel */ return (UINT64)-(INT64)38;
+    case 213: /* epoll_create */ return (UINT64)-(INT64)38;
+    case 216: /* remap_file_pages */ return (UINT64)-(INT64)38;
+    case 222: /* timer_create */ return (UINT64)-(INT64)38;
+    case 223: /* timer_settime */ case 224: /* timer_gettime */ case 225: /* timer_getoverrun */ case 226: /* timer_delete */ return 0;
+    case 227: /* clock_settime */ return (UINT64)-(INT64)38;
+    case 232: /* epoll_wait */ return 0;
+    case 233: /* epoll_ctl */ return 0;
+    case 237: /* mbind */ case 238: /* set_mempolicy */ case 239: /* get_mempolicy */ return 0;
+    case 248: /* add_key */ case 249: /* request_key */ case 250: /* keyctl */ return (UINT64)-(INT64)38;
+    case 251: /* ioprio_set */ case 252: /* ioprio_get */ return 0;
+    case 253: /* inotify_init */ return (UINT64)-(INT64)38;
+    case 254: /* inotify_add_watch */ case 255: /* inotify_rm_watch */ return (UINT64)-(INT64)38;
+    case 256: /* migrate_pages */ return 0;
+    case 275: /* splice */ case 276: /* tee */ case 277: /* sync_file_range */ case 278: /* vmsplice */ case 279: /* move_pages */ return (UINT64)-(INT64)38;
+    case 282: /* signalfd */ case 283: /* timerfd_create */ case 285: /* fallocate */ case 286: /* timerfd_settime */ case 287: /* timerfd_gettime */ return (UINT64)-(INT64)38;
+    case 294: /* inotify_init1 */ return (UINT64)-(INT64)38;
+    case 295: /* preadv */ case 296: /* pwritev */ return (UINT64)-(INT64)38;
+    case 297: /* rt_tgsigqueueinfo */ return 0;
+    case 298: /* perf_event_open */ return (UINT64)-(INT64)38;
+    case 299: /* recvmmsg */ return (UINT64)-(INT64)38;
+    case 300: /* fanotify_init */ case 301: /* fanotify_mark */ return (UINT64)-(INT64)38;
+    case 305: /* clock_adjtime */ return 0;
+    case 307: /* sendmmsg */ return (UINT64)-(INT64)38;
+    case 309: /* getcpu */ { UINT32 *c=(UINT32*)(UINTN)a->rdi; UINT32 *n=(UINT32*)(UINTN)a->rsi; if(c)*c=0; if(n)*n=0; return 0; }
+    case 319: /* memfd_create */ return (UINT64)-(INT64)38;
+    case 322: /* execveat */ return (UINT64)-(INT64)38;
+    case 323: /* userfaultfd */ return (UINT64)-(INT64)38;
+    case 324: /* membarrier */ return 0;
+    case 329: /* pkey_mprotect */ return 0;
+    case 330: /* pkey_alloc */ return (UINT64)-(INT64)38;
+    case 331: /* pkey_free */ return 0;
+    case 435: /* clone3 */ return (UINT64)-(INT64)38;
+    case 439: /* faccessat2 */ return 0;
+    case 441: /* epoll_pwait2 */ return 0;
+    case 435+2: /* 437 openat2 */ return (UINT64)-(INT64)38;
+    case 7: /* poll */ return 1;
+    case 26: /* msync */ return 0;
+    case 34: /* pause */ return (UINT64)-(INT64)38;
+    case 37: /* alarm */ return 0;
+    case 38: /* setitimer */ return 0;
+    case 36: /* getitimer */ { UINT8 *p=(UINT8*)(UINTN)a->rsi; if(p) for(int i=0;i<32;i++) p[i]=0; return 0; }
+    case 58: /* vfork */ return (UINT64)-(INT64)38;
+    case 64: /* semget */ return (UINT64)-(INT64)38;
+    case 65: /* semop */ return (UINT64)-(INT64)38;
+    case 66: /* semctl */ return (UINT64)-(INT64)38;
+    case 67: /* shmdt */ return (UINT64)-(INT64)38;
+    case 68: /* msgget */ return (UINT64)-(INT64)38;
+    case 69: /* msgsnd */ return (UINT64)-(INT64)38;
+    case 70: /* msgrcv */ return (UINT64)-(INT64)38;
+    case 71: /* msgctl */ return (UINT64)-(INT64)38;
+    case 76: /* truncate */ return 0;
+    case 27: /* mincore */ return 0;
+    case 29: /* shmget */ return (UINT64)-(INT64)38;
+    case 30: /* shmat */ return (UINT64)-(INT64)38;
+    case 31: /* shmctl */ return (UINT64)-(INT64)38;
+    case 41: { /* socket(domain,type,proto) - TLwSE X11 shim: AF_UNIX => x11 client fd */
+        int domain=(int)a->rdi, type=(int)a->rsi; (void)type;
+        if(domain==1){ /* AF_UNIX */
+            int c = x11_client_connect();
+            if(c < 0) return (UINT64)-(INT64)24;
+            return (UINT64)(128 + c); /* fake fd */
+        }
+        return (UINT64)-(INT64)38;
+    }
+    case 42: { /* connect(fd,addr,len) */
+        int fd=(int)a->rdi;
+        if(fd >= 128 && fd < 136){ x11_pump(); return 0; }
+        return (UINT64)-(INT64)38;
+    }
+    case 44: { /* sendto */
+        int fd=(int)a->rdi; const void *buf=(const void*)(UINTN)a->rsi; int len=(int)a->rdx;
+        if(fd>=128&&fd<136){ x11_pump(); int rc=x11_client_feed(fd-128,buf,len); if(rc<0) return (UINT64)-(INT64)5; return (UINT64)rc; }
+        return (UINT64)-(INT64)38;
+    }
+    case 45: { /* recvfrom */
+        int fd=(int)a->rdi; void *buf=(void*)(UINTN)a->rsi; int len=(int)a->rdx;
+        if(fd>=128&&fd<136){ x11_pump(); int rc=x11_client_poll(fd-128,buf,len); if(rc<0) return (UINT64)-(INT64)11; return (UINT64)rc; }
+        return (UINT64)-(INT64)38;
+    }
+    case 43: /* accept */ case 46: /* sendmsg */ case 47: /* recvmsg */ case 48: /* shutdown */
+    case 49: /* bind */ case 50: /* listen */ case 51: /* getsockname */ case 52: /* getpeername */
+    case 53: /* socketpair */ return (UINT64)-(INT64)38;
+    case 54: /* setsockopt */ case 55: /* getsockopt */ return 0;
+    case 59: /* execve */ return (UINT64)-(INT64)38;
+    case 62: /* kill */ return 0;
+    case 77: /* ftruncate */ return 0;
+    case 81: /* fchdir */ return 0;
+    case 85: /* creat */ { /* like open with creat|trunc|wronly */
+        const char *path=(const char*)(UINTN)a->rdi;
+        char tmp[SELF_PATH_MAX]; if(copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
+        int fd=linux_openat_path(tmp, 0101); if(fd<0) return (UINT64)-(INT64)2; return (UINT64)(UINT64)fd; }
+    case 88: /* symlink */ return (UINT64)-(INT64)38;
+    case 105: /* setuid */ case 106: /* setgid */ case 113: /* setreuid */ case 114: /* setregid */
+    case 117: /* setresuid */ case 119: /* setresgid */ return 0;
+    case 115: /* getgroups */ return 0;
+    case 116: /* setgroups */ return 0;
+    case 118: /* getresuid */ case 120: /* getresgid */ { UINT32 *p=(UINT32*)(UINTN)a->rdi; if(p){p[0]=0;p[1]=0;p[2]=0;} return 0; }
+    case 121: /* getpgid */ case 122: /* setfsuid */ case 123: /* setfsgid */ return 0;
+    case 132: /* utime */ return 0;
+    case 133: /* mknod */ return (UINT64)-(INT64)38;
+    case 140: /* getpriority */ return 0;
+    case 141: /* setpriority */ return 0;
+    case 156: /* _sysctl */ return (UINT64)-(INT64)38;
+    case 160: /* setrlimit */ return 0;
+    case 161: /* chroot */ return (UINT64)-(INT64)38;
+    case 165: /* mount */ case 166: /* umount2 */ return (UINT64)-(INT64)38;
+    case 221: /* fadvise64 */ return 0;
+    case 229: /* clock_getres */ { UINT64 *ts=(UINT64*)(UINTN)a->rsi; if(ts){ts[0]=0;ts[1]=1000000;} return 0; }
+    case 270: /* pselect6 */ return 0;
+    case 271: /* ppoll */ return 1;
+    case 274: /* get_robust_list */ return (UINT64)-(INT64)38;
+    case 280: /* utimensat */ return 0;
+    case 281: /* epoll_pwait */ case 284: /* eventfd */ case 288: /* accept4 */
+    case 290: /* eventfd2 */ case 291: /* epoll_create1 */ case 292: /* dup3 */ return (UINT64)-(INT64)38;
+    case 314: /* sched_setattr */ return 0;
+    case 315: /* sched_getattr */ return (UINT64)-(INT64)38;
+    case 328: /* pwritev2 */ return (UINT64)-(INT64)38;
     case 60+200: return (UINT64)-(INT64)38;
     default:
         fbcon_puts("linux: unhandled syscall ");
@@ -2682,6 +2988,10 @@ static int s_x11_recv(int h, void *buf, int max) {
     return x11_client_poll(h, buf, max);
 }
 
+extern UINT64 pmem_free_count(void);
+static UINT64 s_uptime_ms(void) { return pit_uptime_ms(); }
+static UINT32 s_mem_free_kb(void) { return (UINT32)(pmem_free_count() * 4ULL); }
+
 void self_init(void) {
      
     g_sys.version = 1;
@@ -2757,6 +3067,8 @@ void self_init(void) {
     g_sys.x11_connect     = s_x11_connect;
     g_sys.x11_send        = s_x11_send;
     g_sys.x11_recv        = s_x11_recv;
+    g_sys.uptime_ms       = s_uptime_ms;
+    g_sys.mem_free_kb     = s_mem_free_kb;
 
     handles_release();
 

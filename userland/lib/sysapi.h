@@ -122,6 +122,13 @@ typedef struct {
     void (*SELF_MS_ABI win_draw_string)(int h, int x, int y, const char *s, UINT32 color, int scale);
     void (*SELF_MS_ABI win_present)(int h);
     int  (*SELF_MS_ABI win_set_title)(int h, const char *title);
+
+    int  (*SELF_MS_ABI x11_connect)(void);
+    int  (*SELF_MS_ABI x11_send)(int h, const void *buf, int len);
+    int  (*SELF_MS_ABI x11_recv)(int h, void *buf, int max);
+
+    UINT64 (*SELF_MS_ABI uptime_ms)(void);
+    UINT32 (*SELF_MS_ABI mem_free_kb)(void);
 } SysTable;
 
  
@@ -133,7 +140,7 @@ typedef struct {
 #define MAP_ANONYMOUS 0x20
 
  
-_Static_assert(sizeof(SysTable) == 0x228, "SysTable size drifted from the kernel");
+_Static_assert(sizeof(SysTable) == 0x250, "SysTable size drifted from the kernel");
 _Static_assert(__builtin_offsetof(SysTable, dyn_bind)   == 0x160, "SysTable.dyn_bind offset drifted");
 _Static_assert(__builtin_offsetof(SysTable, gfx_upload)  == 0x168, "SysTable.gfx_upload offset drifted");
 _Static_assert(__builtin_offsetof(SysTable, drv_register)== 0x170, "SysTable.drv_register offset drifted");

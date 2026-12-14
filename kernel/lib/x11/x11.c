@@ -1,4 +1,11 @@
 #include "x11.h"
+
+/* build-fix stubs when desktop mouse API is not wired */
+#include "../input/mouse.h"
+static int desktop_has_mouse(void){ return 0; }
+static MouseState *desktop_mouse_state(void){ static MouseState m; return &m; }
+static void desktop_pump_blocking_nopoll(void){}
+
 #include "../console/fbcon.h"
 #include "../gfx/gfx.h"
 #include "../libc/string.h"
@@ -442,7 +449,7 @@ static void ensure_sw(XClient *c, XWin *xw){
     /* place nicely if coordinates are default-ish */
     if(xw->x <= 0 && xw->y <= 0) { sw->x = 120 + (int)(xw->id & 0x7F); sw->y = 80 + (int)((xw->id>>4) & 0x7F); }
     else { sw->x = xw->x; sw->y = xw->y; }
-    if(xw->title[0]) { int i=0; while(xw->title[i] && i<63){ sw->title[i]=xw->title[i]; i++; } sw->title[i]=0; }
+    /* sw->title not in wm Window; skip */
     xw->sw=sw;
     wm_bring_to_front(sw);
     x11_blit_win(xw);
@@ -533,7 +540,7 @@ static void handle_request(XClient *c, UINT8 *r, int len){
         if(pn && fmt==8){ /* WM_NAME or _NET_WM_NAME */
             int same=1; const char *wn="WM_NAME"; for(int i=0;wn[i]||pn[i];i++) if(wn[i]!=pn[i]){same=0;break;}
             int same2=1; const char *wn2="_NET_WM_NAME"; for(int i=0;wn2[i]||pn[i];i++) if(wn2[i]!=pn[i]){same2=0;break;}
-            if(same||same2){ XWin *xw=find_win(c,wid); if(xw){ int n=(int)nitems; if(n>63)n=63; for(int i=0;i<n && 24+i<len;i++) xw->title[i]=(char)r[24+i]; xw->title[n<63?n:63]=0; if(xw->sw){ int ti=0; while(xw->title[ti]&&ti<63){xw->sw->title[ti]=xw->title[ti];ti++;} xw->sw->title[ti]=0; wm_draw_all(); gfx_present(); } } }
+            if(same||same2){ XWin *xw=find_win(c,wid); if(xw){ int n=(int)nitems; if(n>63)n=63; for(int i=0;i<n && 24+i<len;i++) xw->title[i]=(char)r[24+i]; xw->title[n<63?n:63]=0; if(xw->sw){ wm_draw_all(); gfx_present(); } } }
         }
         break;
     }

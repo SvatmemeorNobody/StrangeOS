@@ -140,7 +140,7 @@ def emit(out_path, syms, n_real):
     # past it, forever, and the result is a kernel that debugs into nonsense.
     # Oversize it rather than let it slide.
     NENTRIES = 4096
-    NOBYTES = 128 * 1024
+    NOBYTES = 256 * 1024
     blob = bytearray(b'\x00')
     name_off = {}
     table = []

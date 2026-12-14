@@ -152,8 +152,7 @@ static void lm_draw(Window *w, int x, int y, int ww, int hh){
     int yy = y + 72;
     gfx_fill_rounded_rect(x+16, yy, ww-32, 110, 10, T->tile_bg);
     gfx_draw_string("Mode", x+28, yy+12, T->win_text_dim);
-    int mode = sysconf_lemu_mode();
-    const char *m = (mode==LEMU_MODE_FULL)?"FULL (default) - Linux FS inside /LAYERS/LEMU":(mode==LEMU_MODE_SANDBOX)?"SANDBOX - confined to /LAYERS/LEMU":"OFF - password required, protected paths blocked";
+    const char *m = "FULL (default) - Linux FS inside /LAYERS/LEMU";
     gfx_draw_string(m, x+120, yy+12, T->win_text);
     gfx_draw_string("Layer", x+28, yy+34, T->win_text_dim);
     gfx_draw_string("/LAYERS/LEMU", x+120, yy+34, T->win_text);

@@ -156,6 +156,10 @@ extern g_self_tcb               ; FS base -- the thread pointer, or 0 for none
 ; here accept the CR4 bit and then trap the instruction, so a successful CR4
 ; write is not permission to run it. paging_fsgsbase_ok() sets the flag.
 extern g_fsgsbase_ok
+extern g_linux_syscall_stack
+extern g_linux_syscall_frame
+extern g_linux_user_rsp_tmp
+extern linux_syscall_dispatch
 
 ; MS ABI void fn(UINT64 frame, UINT32 vec), see SelfCallArgs in self.c.
 extern self_syscall_dispatch
@@ -198,8 +202,11 @@ self_call:
     mov  [rcx+8],  r8             ; CS   (ring 3, RPL 3)
     mov  qword [rcx+16], 0x202    ; RFLAGS: IF on (the timer must keep running
                                   ; while a .self is on the CPU), bit 1 always 1
-    lea  r8, [rcx+40]
-    mov  [rcx+24], r8             ; RSP  after iretq: just above consumed frame
+    mov  [rcx+24], rdx            ; RSP = the program's stack top as passed in.
+                                  ; rcx is the iretq frame base (top-40), which is
+                                  ; 8 mod 16 and is NOT where argc/auxv live.
+                                  ; Using rcx here misaligns every user frame by 8
+                                  ; (ld-linux #GP on movaps) and hides the arg block.
     mov  r8, [rel g_self_ss]
     mov  [rcx+32], r8             ; SS
 
@@ -242,7 +249,6 @@ self_returned:
     ; the whole epilogue run on an attacker- (or accident-) chosen stack, which
     ; is why the exit triple-faulted with nothing able to print.
     mov  rsp, [rel g_self_kern_rsp]
-    mov  qword [rel g_self_user_rsp], 0
     pop  r15
     pop  r14
     pop  r13
@@ -466,102 +472,6 @@ self_exc_common:
     add  rsp, 16                  ; drop vector + error_code
     iretq
 
-; ------------------------------------------------------------------
-; Linux SYSCALL entry (LSTAR). Reached from ring 3 via `syscall`.
-; CPU state on entry: RCX=user RIP, R11=user RFLAGS, RSP=user RSP,
-; CS=KCODE, SS=KDATA (from STAR). IF/TF cleared by SFMASK.
-; We swap to a kernel stack, call linux_syscall_dispatch, return via IRETQ.
-; ------------------------------------------------------------------
-global linux_syscall_entry
-extern linux_syscall_dispatch
-
-section .bss
-align 16
-g_linux_syscall_stack: resb 16384
-g_linux_syscall_stack_top:
-
-section .text
-linux_syscall_entry:
-    ; Save original regs in callee-saved scratch before touching anything.
-    mov [rel g_lsx_rax], rax
-    mov [rel g_lsx_rdi], rdi
-    mov [rel g_lsx_rsi], rsi
-    mov [rel g_lsx_rdx], rdx
-    mov [rel g_lsx_r10], r10
-    mov [rel g_lsx_r8],  r8
-    mov [rel g_lsx_r9],  r9
-    mov [rel g_lsx_rcx], rcx   ; user RIP
-    mov [rel g_lsx_r11], r11   ; user RFLAGS
-    mov [rel g_linux_syscall_user_rsp], rsp
-
-    lea rsp, [rel g_linux_syscall_stack_top]
-    and rsp, -16
-
-    ; Build iretq frame first (40 bytes) so C can make it killable.
-    sub rsp, 40
-    mov rax, [rel g_lsx_rcx]
-    mov [rsp+0], rax              ; RIP
-    mov qword [rsp+8], 0x1B       ; CS = UCODE|3
-    mov rax, [rel g_lsx_r11]
-    or rax, 0x200                 ; ensure IF on return
-    mov [rsp+16], rax             ; RFLAGS
-    mov rax, [rel g_linux_syscall_user_rsp]
-    mov [rsp+24], rax             ; user RSP
-    mov qword [rsp+32], 0x23      ; SS = UDATA|3
-    mov [rel g_linux_syscall_frame], rsp
-
-    ; LinuxSyscallArgs (10 qwords) + 32 shadow = 112
-    sub rsp, 112
-    mov rax, [rel g_lsx_rax]
-    mov [rsp+32], rax
-    mov rax, [rel g_lsx_rdi]
-    mov [rsp+40], rax
-    mov rax, [rel g_lsx_rsi]
-    mov [rsp+48], rax
-    mov rax, [rel g_lsx_rdx]
-    mov [rsp+56], rax
-    mov rax, [rel g_lsx_r10]
-    mov [rsp+64], rax
-    mov rax, [rel g_lsx_r8]
-    mov [rsp+72], rax
-    mov rax, [rel g_lsx_r9]
-    mov [rsp+80], rax
-    mov rax, [rel g_lsx_rcx]
-    mov [rsp+88], rax
-    mov rax, [rel g_lsx_r11]
-    mov [rsp+96], rax
-    mov rax, [rel g_linux_syscall_user_rsp]
-    mov [rsp+104], rax
-
-    lea rcx, [rsp+32]
-    call linux_syscall_dispatch
-
-    ; RAX = return value. Restore Linux-syscall-preserved regs (all except RAX,RCX,R11).
-    mov rdi, [rel g_lsx_rdi]
-    mov rsi, [rel g_lsx_rsi]
-    mov rdx, [rel g_lsx_rdx]
-    mov r10, [rel g_lsx_r10]
-    mov r8,  [rel g_lsx_r8]
-    mov r9,  [rel g_lsx_r9]
-    add rsp, 112
-    iretq
-
-section .data
-global g_linux_syscall_user_rsp
-global g_linux_syscall_frame
-g_linux_syscall_user_rsp: dq 0
-g_linux_syscall_frame: dq 0
-g_lsx_rax: dq 0
-g_lsx_rdi: dq 0
-g_lsx_rsi: dq 0
-g_lsx_rdx: dq 0
-g_lsx_r10: dq 0
-g_lsx_r8:  dq 0
-g_lsx_r9:  dq 0
-g_lsx_rcx: dq 0
-g_lsx_r11: dq 0
-
-section .text
 ; ---------- Stubs 0..31, mirroring isr.asm's push order ----------
 %macro SELF_NOERR 1
 global self_isr %+ %1
@@ -620,3 +530,69 @@ self_isr_table:
     dq self_isr %+ vec
 %assign vec vec+1
 %endrep
+
+
+; ------------------------------------------------------------------
+; Linux syscall entry via the `syscall` instruction (EFER.SCE + LSTAR).
+;
+; At entry (CPL3 -> CPL0):
+;   RAX = syscall number, RDI/RSI/RDX/R10/R8/R9 = args 1..6
+;   RCX = return RIP, R11 = saved RFLAGS, RSP = USER stack pointer
+;   CS/SS come from IA32_STAR, RIP from IA32_LSTAR.
+;
+; `syscall` does NOT switch stacks: we must move to our own kernel stack
+; before touching anything. TSS.RSP0 handles nested IRQs while we are here.
+; We return with iretq (not sysret) because StrangeOS's user SS is CS+8,
+; which sysret's fixed CS+16/CS+8 layout cannot express.
+; ------------------------------------------------------------------
+global self_linux_syscall_entry
+self_linux_syscall_entry:
+    mov  [rel g_linux_user_rsp_tmp], rsp     ; user RSP before we leave it
+    mov  rsp, [rel g_linux_syscall_stack]
+    sub  rsp, 80                             ; LinuxSyscallArgs: 10 qwords
+    and  rsp, -16
+    mov  [rsp+0],  rax                       ; num
+    mov  [rsp+8],  rdi                       ; rdi
+    mov  [rsp+16], rsi                       ; rsi
+    mov  [rsp+24], rdx                       ; rdx
+    mov  [rsp+32], r10                       ; r10
+    mov  [rsp+40], r8                        ; r8
+    mov  [rsp+48], r9                        ; r9
+    mov  [rsp+56], rcx                       ; rip
+    mov  [rsp+64], r11                       ; rflags
+    mov  rax, [rel g_linux_user_rsp_tmp]
+    mov  [rsp+72], rax                       ; rsp
+
+    mov  rcx, rsp                            ; MS ABI first arg = args struct
+    call linux_syscall_dispatch
+
+    ; Build the iretq frame back to CPL3, just below the args block.
+    ; Use RCX/R11 as scratch: the `syscall` instruction itself destroys them
+    ; (RCX = return RIP, R11 = saved RFLAGS), so ring 3 never expects them
+    ; preserved. Every OTHER register must be restored: the Linux syscall ABI
+    ; keeps RDI/RSI/RDX/R10/R8/R9 intact across a syscall, and RAX is our
+    ; return value. iretq restores only RIP/CS/RFLAGS/RSP/SS, so without an
+    ; explicit reload the C dispatcher's leftovers leak into user registers.
+    ; ld-linux keeps the TCB pointer in RDX across set_tid_address -- it got a
+    ; kernel address and faulted. Use R11 as the args base pointer.
+    sub  rsp, 40
+    mov  [rel g_linux_syscall_frame], rsp    ; self_user_kill() rewrites this on exit
+    lea  r11, [rsp+40]                       ; args base = frame+40
+    mov  rcx, [r11+56]                       ; return RIP
+    mov  [rsp+0], rcx
+    movzx rcx, word [rel g_self_cs]
+    mov  [rsp+8], rcx
+    mov  rcx, [r11+64]                       ; saved RFLAGS
+    mov  [rsp+16], rcx
+    mov  rcx, [r11+72]                       ; user RSP at syscall
+    mov  [rsp+24], rcx
+    movzx rcx, word [rel g_self_ss]
+    mov  [rsp+32], rcx
+    ; restore the six syscall argument registers from the saved block
+    mov  rdi, [r11+8]
+    mov  rsi, [r11+16]
+    mov  rdx, [r11+24]
+    mov  r10, [r11+32]
+    mov  r8,  [r11+40]
+    mov  r9,  [r11+48]
+    iretq
