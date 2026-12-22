@@ -2,13 +2,23 @@
 
 StrangeOS is a hobby 64-bit **UEFI-standalone** operating system for x86_64.
 
-It is not a Linux distro and not a bootloader shell toy: it boots through UEFI, exits boot services early, and takes over the machine. The kernel owns the hardware, GUI, scheduler, drivers, filesystem, and userland runtime.
-Made by a 13 year old! Current Budget: 0 $ // 0 rub
-You can try to support this project by promoting it!!
+It is not a Linux distro and not a bootloader shell toy: it boots through UEFI, exits boot services early, and takes over the machine. The kernel owns the hardware, GUI, scheduler, drivers, filesystem, networking, and userland runtime.
+
+Made by a 13-year-old. Current budget: 0 $ / 0 ₽. If you like the project, sharing it helps a lot.
 
 ## Screenshots
 
 ![StrangeOS desktop](docs/screenshots/desktop.png)
+
+*QEMU/OVMF boot screenshot (desktop).*
+
+## Highlights
+
+- UEFI boot, custom kernel (no Linux)
+- Graphical desktop + shell + built-in apps
+- StrangeFS / FAT support, userland `.self` apps
+- Networking stack (TCP/HTTP/HTTPS/NHSS experiments)
+- SCC (Strange C Compiler) and StELF userland experiments
 
 ## What’s in here
 
@@ -29,17 +39,25 @@ Typical build:
 make
 ```
 
-The build produces the kernel image and a bootable `disk.img` layout (when building locally with the full toolchain/assets).
+This produces the kernel image and a bootable `disk.img` (with the full local toolchain/assets).
 
-Useful targets/checks from the full dev environment:
+Useful targets:
 
 ```bash
 make clean check
 ```
-(if it fails to build please download the release they are guaranteed to work with the makefile configs)
+
+If a local build fails, prefer a tagged release image/build config.
+
 ## Running
 
-StrangeOS is usually tested under QEMU/OVMF. A normal local run uses OVMF firmware and the generated disk image.
+StrangeOS is usually tested under QEMU/OVMF:
+
+```bash
+make run
+```
+
+You can also flash `disk.img` to USB for real-hardware testing (UEFI).
 
 ## Userland (`.self`)
 
@@ -64,4 +82,6 @@ Read `LICENSE` and `LICENSE_SCOPE.md` before using anything.
 
 
 
-# CONTACT  Niknikdev@kovati.ru
+## Contact
+
+Niknikdev@kovati.ru
