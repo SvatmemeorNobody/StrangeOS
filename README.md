@@ -6,6 +6,10 @@ It is not a Linux distro and not a bootloader shell toy: it boots through UEFI, 
 Made by a 13 year old! Current Budget: 0 $ // 0 rub
 You can try to support this project by promoting it!!
 
+## Screenshots
+
+![StrangeOS desktop](docs/screenshots/desktop.png)
+
 ## What’s in here
 
 - `boot/` - UEFI boot entry
