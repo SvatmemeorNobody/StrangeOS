@@ -5,6 +5,7 @@ StrangeOS is a hobby 64-bit **UEFI-standalone** operating system for x86_64.
 It is not a Linux distro and not a bootloader shell toy: it boots through UEFI, exits boot services early, and takes over the machine. The kernel owns the hardware, GUI, scheduler, drivers, filesystem, networking, and userland runtime.
 
 Made by a 13-year-old. Current budget: 0 $ / 0 ₽. If you like the project, sharing it helps a lot.
+**Star the project if it boots cleanly for you, it will tell me if you are actually using it and help other tell if it is good without reading nearly 200k lines of code**
 
 ## Screenshots
 
@@ -83,5 +84,5 @@ Read `LICENSE` and `LICENSE_SCOPE.md` before using anything.
 
 
 ## Contact
-
-Niknikdev@kovati.ru
+If you want to chat GO INTO Discussions, clean and official inside Github.
+If you need anything abt License or permission for something or kindness fro me go email at Niknikdev@kovati.ru
