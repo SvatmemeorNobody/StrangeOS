@@ -85,4 +85,4 @@ Read `LICENSE` and `LICENSE_SCOPE.md` before using anything.
 
 ## Contact
 If you want to chat GO INTO Discussions, clean and official inside Github.
-If you need anything abt License or permission for something or kindness fro me go email at Niknikdev@kovati.ru
+If you need anything about License or permission for something send to !! TEMPORARILY UNAVAILABLE !! Niknikdev@kovati.ru
