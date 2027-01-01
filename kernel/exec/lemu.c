@@ -471,8 +471,8 @@ int lemu_run_args(const char *path, int argc, const char **argv) {
         }
         if (ac == 0) { av[0] = last[0]?last:"elf"; ac = 1; }
 
-        static const char *envs[] = { "PATH=/bin:/usr/bin", "HOME=/", "TERM=linux", "USER=root", "SHELL=/bin/sh", "PWD=/" };
-        int ec = 6;
+        static const char *envs[] = { "PATH=/bin:/usr/bin", "HOME=/", "TERM=linux", "USER=root", "SHELL=/bin/sh", "PWD=/", "DISPLAY=:0" };
+        int ec = 7;
 
         UINT64 top = stk_limit & ~0xFULL;
         UINT64 env_ptrs[8];

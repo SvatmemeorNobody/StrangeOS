@@ -9,6 +9,7 @@
 #include "../../mem/heap.h"
 #include "../../gui/icons.h"
 #include "../../gui/wm.h"
+#include "lib/i18n/i18n.h"
 
 extern Fat32 *g_root_fs;
 
@@ -201,16 +202,12 @@ static void f_open_editor(FilesState *st, const char *path) {
 
  
 static void f_run_self(FilesState *st, const char *path) {
-    char *av[3] = {0};
-    av[0] = (char *)path;
-    av[1] = (char *)path;
-    extern void kernel_set_argv(char **a);
-    kernel_set_argv(av);
-    extern int self_run(const char *p);
-    int rc = self_run(path);
-    { char *none[2] = {0}; kernel_set_argv(none); }
-    if (rc != 0) { f_set(st, "the program refused to start"); return; }
-    f_set(st, "ran");
+    /* Open .SELF inside a window (StrangeELF). Safe, non-blocking host. */
+    const App *sw = app_find("StrangeELF");
+    if (!sw) { f_set(st, "StrangeELF host is not registered"); return; }
+    app_handoff_set(path);
+    wm_create(sw);
+    f_set(st, "opened in StrangeELF window");
 }
 
 static void f_run_elf(FilesState *st, const char *path) {
@@ -368,6 +365,37 @@ static void files_open(Window *w) {
     st->entry_len = 0;
     st->entry[0] = 0;
     st->prompt[0] = 0;
+    /* handoff: open a specific folder path */
+    {
+        char want[APP_HANDOFF_MAX];
+        if(app_handoff_take(want, sizeof(want)) && want[0]){
+            UINT32 dir=FSB_ROOT; char leaf[FAT32_NAME_MAX], dircase[256];
+            /* try as directory */
+            if(fsb_resolve(g_root_fs, want, &dir, leaf, sizeof(leaf), dircase, sizeof(dircase))==0){
+                if(leaf[0]==0){
+                    /* root */
+                    st->dir = FSB_ROOT; st->path[0]=0;
+                } else {
+                    /* resolve full path as dir */
+                    Fat32Entry e;
+                    if(fsb_find(g_root_fs, dir, leaf, &e)==0 && fsb_is_dir(&e)){
+                        st->dir = e.first_cluster;
+                        /* build path */
+                        int n=0; for(int i=0; want[i] && n<255; i++) st->path[n++]=want[i];
+                        st->path[n]=0;
+                    } else {
+                        /* maybe it's a file - open parent */
+                        st->dir = dir;
+                        int n=0; /* copy dircase */
+                        /* best effort: use want */
+                        const char *p=want; int last=-1; for(int i=0;p[i];i++) if(p[i]=='/') last=i;
+                        if(last>0){ for(int i=0;i<last && n<255;i++) st->path[n++]=p[i]; st->path[n]=0; }
+                        else { st->path[0]=0; }
+                    }
+                }
+            }
+        }
+    }
     f_reload(st);
     f_set(st, g_root_fs ? "" : "no filesystem");
 }
@@ -565,7 +593,7 @@ static void files_draw(Window *w, int cx, int cy, int cw, int ch) {
         gfx_draw_string(st->prompt, cx + 14, py + 14, FG);
         gfx_draw_string(st->entry, cx + 14, py + 34, OK_C);
         gfx_fill_rect(cx + 14 + gfx_string_width(st->entry, 1), py + 34, 8, 8, FG);
-        gfx_draw_string("Enter confirm    Esc cancel", cx + 14, py + 58, MUTED);
+        gfx_draw_string(i18n_t("Enter confirm    Esc cancel","Enter подтвердить    Esc отмена"), cx + 14, py + 58, MUTED);
         return;
     }
 
@@ -599,7 +627,7 @@ static void files_draw(Window *w, int cx, int cy, int cw, int ch) {
     int col_size = lx + lw - 78;
     int col_type = lx + lw - 8;
 
-    gfx_draw_string("Name", lx + 10, hy + 5, MUTED);
+    gfx_draw_string(i18n_t("Name","Имя"), lx + 10, hy + 5, MUTED);
     const char *hsize = "Size", *htype = "Type";
     gfx_draw_string(hsize, col_size - gfx_string_width(hsize, 1), hy + 5, MUTED);
     gfx_draw_string(htype, col_type - gfx_string_width(htype, 1), hy + 5, MUTED);

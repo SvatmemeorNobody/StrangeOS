@@ -1,16 +1,38 @@
 #include "app.h"
 
 extern const App app_mysti;   /* defined in apps/mysti/mysti.c */
+extern const App app_appempire;
+extern const App app_selfwin;
+extern const App app_updater;
+extern const App app_office;
+extern const App app_mail;
+extern const App app_writer;
+extern const App app_sheets;
+extern const App app_slides;
+extern const App app_notes;
+extern const App app_pdf;
+extern const App app_calendar;
 
 static const App *g_registry[] = {
     &app_strangeshell,
     &app_settings,
+    &app_updater,
     &app_lemumgr,
     &app_layermgr,
+    &app_appempire,
     &app_editor,
     &app_files,
     &app_installer,
     &app_mysti,
+    &app_selfwin,
+    &app_office,
+    &app_mail,
+    &app_writer,
+    &app_sheets,
+    &app_slides,
+    &app_notes,
+    &app_pdf,
+    &app_calendar,
 };
 static const int g_registry_n = sizeof(g_registry) / sizeof(g_registry[0]);
 

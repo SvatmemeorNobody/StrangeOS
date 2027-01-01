@@ -102,6 +102,28 @@ void gfx_set_buffers(void *wall_buf, void *work_buf, UINTN size) {
     g_size = size;
 }
 
+/* ---- target override (windowed SELF surfaces) ---- */
+static UINT32 *g_saved_fb=0;
+static int     g_saved_w=0, g_saved_h=0;
+static UINT32  g_saved_stride=0;
+static int     g_target_on=0;
+
+void gfx_target_set(void *fb, int w, int h) {
+    if (g_target_on) gfx_target_clear();
+    g_saved_fb = g_fb; g_saved_w = g_w; g_saved_h = g_h;
+    g_saved_stride = g_stride;
+    g_fb = (UINT32*)fb; g_w = w; g_h = h; g_stride = (UINT32)w;
+    g_clip_on = 0; /* clip against the new surface bounds */
+    g_target_on = 1;
+}
+void gfx_target_clear(void) {
+    if (!g_target_on) return;
+    g_fb = g_saved_fb; g_w = g_saved_w; g_h = g_saved_h;
+    g_stride = g_saved_stride;
+    g_target_on = 0;
+}
+int gfx_target_active(void) { return g_target_on; }
+
 /* ---- frame ops ---- */
 
 void gfx_begin(void) {

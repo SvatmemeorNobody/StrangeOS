@@ -11,6 +11,27 @@ extern UINT64 pmem_alloc_frame(void);
 #define USB_SUB_BOOT   0x01
 #define USB_PROTO_KBD  0x01
 #define USB_PROTO_MOUSE 0x02
+#define USB_CLASS_MSC  0x08
+#define USB_SUB_SCSI   0x06
+#define USB_PROTO_BOT  0x50
+#define USB_CLASS_PRINTER 0x07
+
+typedef struct __attribute__((packed)) {
+    UINT32 sig;      /* 'USBC' 0x43425355 */
+    UINT32 tag;
+    UINT32 data_len;
+    UINT8 flags;
+    UINT8 lun;
+    UINT8 cmd_len;
+    UINT8 cmd[16];
+} UsbMscCbw;
+
+typedef struct __attribute__((packed)) {
+    UINT32 sig; /* 'USBS' 0x53425355 */
+    UINT32 tag;
+    UINT32 residue;
+    UINT8 status;
+} UsbMscCsw;
 
 typedef volatile UINT32 vu32;
 typedef volatile UINT16 vu16;
@@ -87,8 +108,63 @@ typedef struct {
 
 static vu32 *g_op = 0;  
 static int g_ehci_found = 0;
+
+/* ---- Minimal XHCI scaffold ---- */
+static vu32 *g_xhci_op = 0;
+static vu32 *g_xhci_rt = 0;
+static vu32 *g_xhci_db = 0;
+static UINT64 g_xhci_base = 0;
+static int g_xhci_found = 0;
+static UINT8 g_xhci_ports = 0;
+
+static int xhci_init_controller(PciDev *d) {
+    UINT32 cmdsts = pci_cfg_read32(d->bus, d->dev, d->fn, 0x04);
+    cmdsts |= 0x0006;
+    pci_cfg_write32(d->bus, d->dev, d->fn, 0x04, cmdsts);
+    UINT64 bar0 = d->bar_addr[0] & ~0xFULL;
+    if (!bar0) return -1;
+    g_xhci_base = bar0;
+    vu32 *cap = (vu32 *)(UINTN)bar0;
+    UINT32 caplen = cap[0] & 0xFF;
+    UINT32 hcs1 = cap[1];
+    UINT32 dboff = cap[5];
+    UINT32 rtsoff = cap[6];
+    g_xhci_ports = (hcs1 >> 24) & 0xFF;
+    g_xhci_op = (vu32 *)(UINTN)(bar0 + caplen);
+    g_xhci_rt = (vu32 *)(UINTN)(bar0 + (rtsoff & ~0x1F));
+    g_xhci_db = (vu32 *)(UINTN)(bar0 + (dboff & ~0x3));
+    /* stop controller */
+    g_xhci_op[0] &= ~1u;
+    for (int i=0;i<100000;i++){ if(g_xhci_op[1] & (1u<<0)) break; } /* HCHalted */
+    /* reset */
+    g_xhci_op[0] |= (1u<<1);
+    for (int i=0;i<100000;i++){ if(!(g_xhci_op[0] & (1u<<1))) break; }
+    g_xhci_found = 1;
+    fbcon_puts("usb: xHCI controller found (scaffold)\n");
+    return 0;
+}
+
 static UsbHidDev g_hid[4];
 static int g_hid_n = 0;
+
+typedef struct {
+    int present;
+    int addr;
+    int ep_in;
+    int ep_out;
+    int maxpkt_in;
+    int maxpkt_out;
+    UINT32 tag;
+    int toggle_in;
+    int toggle_out;
+} UsbMscDev;
+static UsbMscDev g_msc[2];
+static int g_msc_n = 0;
+static int g_usb_printer_n = 0;
+
+int usb_msc_present(void){ return g_msc_n; }
+int usb_printer_present(void){ return g_usb_printer_n; }
+int usb_xhci_present(void){ return g_xhci_found; }
 static int g_usb_ready = 0;
 
  
@@ -185,6 +261,72 @@ static int ehci_ctrl_xfer(int addr, int maxpkt, int speed, UsbSetup *s, void *da
     return rc;
 }
 
+static int ehci_bulk_xfer(int addr, int ep, int maxpkt, int in, void *data, int len, int *toggle) {
+    if (!g_op || len < 0) return -1;
+    EhciQh *qh = (EhciQh *)dma_alloc_4k();
+    EhciQtd *qtds = (EhciQtd *)dma_alloc_4k();
+    UINT8 *ddma = (UINT8 *)dma_alloc_4k();
+    if (!qh || !qtds || !ddma) return -1;
+    if (data && len > 0 && !in) for (int i=0;i<len && i<4096;i++) ddma[i]=((UINT8*)data)[i];
+    int remaining=len, off=0, n=0, tog=*toggle;
+    while (remaining > 0 && n < 8) {
+        int chunk = remaining > maxpkt ? maxpkt : remaining;
+        if (chunk > 4096) chunk = 4096;
+        qtd_fill(&qtds[n], in?1:0, ddma+off, chunk, tog);
+        if (n>0) qtds[n-1].next = phys32(&qtds[n]);
+        tog ^= 1; off += chunk; remaining -= chunk; n++;
+    }
+    if (n==0) { qtd_fill(&qtds[0], in?1:0, ddma, 0, tog); n=1; tog^=1; }
+    qtds[n-1].next = 1;
+    qh_init(qh, addr, ep, maxpkt, 2 /*HS*/, &qtds[0]);
+    EhciQh *head = (EhciQh *)(UINTN)(g_op[6] & ~0x1Fu);
+    qh->next = head->next;
+    head->next = phys32(qh) | 2;
+    int rc = ehci_run_qh(qh);
+    head->next = qh->next;
+    if (rc == 0) {
+        *toggle = tog;
+        if (in && data && len>0) for (int i=0;i<len && i<4096;i++) ((UINT8*)data)[i]=ddma[i];
+    }
+    return rc;
+}
+
+static int usb_msc_bot(UsbMscDev *d, UINT8 *cmd, int cmdlen, void *data, UINT32 len, int in) {
+    if (!d || !d->present) return -1;
+    UsbMscCbw *cbw=(UsbMscCbw*)dma_alloc_4k();
+    UsbMscCsw *csw=(UsbMscCsw*)dma_alloc_4k();
+    if(!cbw||!csw) return -1;
+    for(int i=0;i<(int)sizeof(UsbMscCbw);i++) ((UINT8*)cbw)[i]=0;
+    cbw->sig = 0x43425355; cbw->tag = ++d->tag; cbw->data_len = len; cbw->flags = in?0x80:0x00; cbw->lun = 0; cbw->cmd_len = (UINT8)cmdlen;
+    for(int i=0;i<cmdlen && i<16;i++) cbw->cmd[i]=cmd[i];
+    if (ehci_bulk_xfer(d->addr, d->ep_out, d->maxpkt_out, 0, cbw, 31, &d->toggle_out) != 0) return -2;
+    if (len > 0) {
+        int rc = ehci_bulk_xfer(d->addr, in?d->ep_in:d->ep_out, in?d->maxpkt_in:d->maxpkt_out, in, data, (int)len, in?&d->toggle_in:&d->toggle_out);
+        if (rc != 0) return -3;
+    }
+    if (ehci_bulk_xfer(d->addr, d->ep_in, d->maxpkt_in, 1, csw, 13, &d->toggle_in) != 0) return -4;
+    if (csw->sig != 0x53425355 || csw->status != 0) return -5;
+    return 0;
+}
+
+/* Real MSC read/write (EHCI path) */
+int usb_msc_read(int dev, UINT32 lba, void *buf, UINT32 count){
+    if (dev < 0 || dev >= g_msc_n) return -1;
+    UsbMscDev *d=&g_msc[dev]; if(!d->present) return -1;
+    UINT8 cmd[16]={0}; cmd[0]=0x28; /* READ(10) */
+    cmd[2]=(lba>>24)&0xFF; cmd[3]=(lba>>16)&0xFF; cmd[4]=(lba>>8)&0xFF; cmd[5]=lba&0xFF;
+    cmd[7]=(count>>8)&0xFF; cmd[8]=count&0xFF;
+    return usb_msc_bot(d,cmd,10,buf,count*512,1);
+}
+int usb_msc_write(int dev, UINT32 lba, const void *buf, UINT32 count){
+    if (dev < 0 || dev >= g_msc_n) return -1;
+    UsbMscDev *d=&g_msc[dev]; if(!d->present) return -1;
+    UINT8 cmd[16]={0}; cmd[0]=0x2A; /* WRITE(10) */
+    cmd[2]=(lba>>24)&0xFF; cmd[3]=(lba>>16)&0xFF; cmd[4]=(lba>>8)&0xFF; cmd[5]=lba&0xFF;
+    cmd[7]=(count>>8)&0xFF; cmd[8]=count&0xFF;
+    return usb_msc_bot(d,cmd,10,(void*)buf,count*512,0);
+}
+
 static int g_next_usb_addr = 1;
 static int usb_set_address(int speed) {
     int addr = g_next_usb_addr;
@@ -196,27 +338,60 @@ static int usb_set_address(int speed) {
     return addr;
 }
 
-static int parse_hid_config(UINT8 *cfg, int len, UsbHidDev *out) {
-    int off = 0; int if_proto = 0; int in_ep = 0, in_max = 8;
+
+static void parse_msc_config(UINT8 *cfg, int len, int addr) {
+    int off = 0; int got_msc = 0; UsbMscDev msc; msc.present=0; msc.addr=addr; msc.ep_in=0; msc.ep_out=0; msc.maxpkt_in=64; msc.maxpkt_out=64; msc.tag=1;
     while (off + 2 <= len) {
-        UINT8 l = cfg[off]; UINT8 t = cfg[off+1];
-        if (l < 2) break;
-        if (t == 4 && l >= sizeof(UsbIfDesc)) {
-            UsbIfDesc *id = (UsbIfDesc *)(cfg+off);
-            if (id->bInterfaceClass == USB_CLASS_HID && id->bInterfaceSubClass == USB_SUB_BOOT)
-                if_proto = id->bInterfaceProtocol;
-        }
-        if (t == 5 && l >= sizeof(UsbEpDesc) && if_proto) {
-            UsbEpDesc *ed = (UsbEpDesc *)(cfg+off);
-            if ((ed->bmAttributes & 3) == 3 && (ed->bEndpointAddress & 0x80)) {
-                in_ep = ed->bEndpointAddress & 0x0F;
-                in_max = ed->wMaxPacketSize & 0x7FF;
-                out->proto = if_proto; out->ep = in_ep; out->maxpkt = in_max;
-                return 0;
+        UINT8 bl = cfg[off]; UINT8 bt = cfg[off + 1]; if (bl < 2) break;
+        if (bt == 4 && bl >= sizeof(UsbIfDesc)) {
+            UsbIfDesc *id = (UsbIfDesc *)(cfg + off);
+            got_msc = (id->bInterfaceClass == USB_CLASS_MSC && id->bInterfaceSubClass == USB_SUB_SCSI && id->bInterfaceProtocol == USB_PROTO_BOT);
+            if (got_msc) { msc.present=1; msc.ep_in=0; msc.ep_out=0; }
+            if (id->bInterfaceClass == USB_CLASS_PRINTER) { g_usb_printer_n++; fbcon_puts("usb: printer class device detected\n"); }
+        } else if (got_msc && bt == 5 && bl >= sizeof(UsbEpDesc)) {
+            UsbEpDesc *ed = (UsbEpDesc *)(cfg + off);
+            if ((ed->bmAttributes & 3) == 2) {
+                UINT16 mp = ed->wMaxPacketSize & 0x7FF; if(mp<8) mp=64;
+                if (ed->bEndpointAddress & 0x80) { msc.ep_in = ed->bEndpointAddress & 0x0F; msc.maxpkt_in = mp; }
+                else { msc.ep_out = ed->bEndpointAddress & 0x0F; msc.maxpkt_out = mp; }
             }
         }
-        off += l;
+        off += bl;
     }
+    if (msc.present && msc.ep_in && msc.ep_out && g_msc_n < 2) { msc.toggle_in=0; msc.toggle_out=0; g_msc[g_msc_n++] = msc; fbcon_puts("usb: MSC (bulk-only) device detected\n"); }
+}
+static int parse_hid_config(UINT8 *cfg, int len, UsbHidDev *out) {
+    int off = 0;
+    int got_if = 0, if_proto = 0;
+    while (off + 2 <= len) {
+        UINT8 bl = cfg[off];
+        UINT8 bt = cfg[off + 1];
+        if (bl < 2) break;
+        if (bt == 4 && bl >= sizeof(UsbIfDesc)) {
+            UsbIfDesc *id = (UsbIfDesc *)(cfg + off);
+            got_if = 0; if_proto = 0;
+            if (id->bInterfaceClass == USB_CLASS_HID) {
+                got_if = 1; out->ep = 0; out->maxpkt = 8;
+                if (id->bInterfaceSubClass == USB_SUB_BOOT &&
+                    (id->bInterfaceProtocol == USB_PROTO_KBD || id->bInterfaceProtocol == USB_PROTO_MOUSE)) {
+                    if_proto = id->bInterfaceProtocol;
+                } else {
+                    if (id->bInterfaceProtocol == USB_PROTO_MOUSE) if_proto = USB_PROTO_MOUSE;
+                    else if_proto = USB_PROTO_KBD; /* generic HID fallback */
+                }
+            }
+        } else if (got_if && bt == 5 && bl >= sizeof(UsbEpDesc)) {
+            UsbEpDesc *ed = (UsbEpDesc *)(cfg + off);
+            if ((ed->bmAttributes & 3) == 3 && (ed->bEndpointAddress & 0x80)) {
+                out->ep = ed->bEndpointAddress & 0x0F;
+                out->maxpkt = ed->wMaxPacketSize & 0x7FF;
+                if (out->maxpkt < 8) out->maxpkt = 8;
+                if (out->maxpkt > 64) out->maxpkt = 64;
+            }
+        }
+        off += bl;
+    }
+    if (got_if && out->ep) { out->proto = if_proto; out->present = 1; return 0; }
     return -1;
 }
 
@@ -418,6 +593,7 @@ static void ehci_try_port(int port, int speed) {
     if (ehci_ctrl_xfer(addr, dd.bMaxPacketSize0 ? dd.bMaxPacketSize0 : 64, 2, &gc, cfgbuf, total, 1) != 0) return;
 
     UsbHidDev hd = {0};
+    parse_msc_config(cfgbuf, total, addr);
     if (parse_hid_config(cfgbuf, total, &hd) != 0) return;
     /* SET_CONFIGURATION */
     UsbSetup scfg = {0x00, 9, cd->bConfigurationValue, 0, 0};
@@ -462,6 +638,13 @@ void usb_init(void) {
                     for (UINT32 p = 0; p < nports && p < 8; p++) ehci_try_port((int)p, 2);
                 } else {
                     fbcon_puts("usb: EHCI init failed\n");
+                }
+            }
+            if (d->class_prog == 0x30 && !g_xhci_found) {
+                if (xhci_init_controller(d) == 0) {
+                    fbcon_puts("usb: xHCI ready (enumeration scaffold)\n");
+                } else {
+                    fbcon_puts("usb: xHCI init failed\n");
                 }
             }
         }

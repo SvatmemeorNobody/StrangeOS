@@ -130,6 +130,9 @@ typedef struct {
     /* Cookies, per origin. */
     const char *(*cookie_get)(void *user, const char *name);
     void  (*cookie_set)(void *user, const char *name, const char *val);
+
+    /* Synchronous HTTP(S) GET (returns 0 on success). */
+    int (*http_get)(void *user, const char *url, char *out, int out_max, int *out_len);
 } MystiJSHost;
 
  

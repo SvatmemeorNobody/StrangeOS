@@ -328,8 +328,10 @@ EFI_STATUS kernel_main(EFI_SYSTEM_TABLE *st, EFI_HANDLE ih) {
     extern AtaDevice *ata_get(int);
 
      
+    { extern void hwdetect_scan(void); hwdetect_scan(); }
     if (hda_init()) fbcon_puts("hda: codec up\n");
     else fbcon_puts("hda: unavailable\n");
+    { extern int ac97_init(void); ac97_init(); }
 
      
 
@@ -983,6 +985,7 @@ klog_group("INSTALL");
     {
         extern int sysconf_init(void);
         sysconf_init();
+        { extern void kbd_set_lang_ru(int); extern int sysconf_lang_ru(void); kbd_set_lang_ru(sysconf_lang_ru()); }
     }
 
      

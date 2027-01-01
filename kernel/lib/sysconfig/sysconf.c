@@ -175,6 +175,15 @@ int sysconf_show_version(void) {
     return sysconf_get_int(SYSCONF_SHOW_VERSION, 1);
 }
 
+int sysconf_lang_ru(void) {
+    char v[8];
+    if (sysconf_get(SYSCONF_LANG, v, sizeof(v)) != 0) return 0;
+    return (v[0]=='r' || v[0]=='R') ? 1 : 0;
+}
+int sysconf_set_lang(const char *lang) {
+    return sysconf_set(SYSCONF_LANG, lang ? lang : "en");
+}
+
  
 int sysconf_login_required(void) {
     char pw[64];

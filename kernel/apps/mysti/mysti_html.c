@@ -103,7 +103,12 @@ static int css_inline_display(const char *attr) {
     if (!v || n == 0) return -1;
     if (n == 4 && v[0]=='n' && v[1]=='o' && v[2]=='n' && v[3]=='e') return 0;
     if (n == 6 && v[0]=='i' && v[1]=='n' && v[2]=='l' && v[3]=='i' && v[4]=='n' && v[5]=='e') return 2;
+    if (n == 12 && v[0]=='i' && v[1]=='n' && v[2]=='l' && v[3]=='i' && v[4]=='n' && v[5]=='e' && v[6]=='-' && v[7]=='b' && v[8]=='l' && v[9]=='o' && v[10]=='c' && v[11]=='k') return 2;
     if (n == 5 && v[0]=='b' && v[1]=='l' && v[2]=='o' && v[3]=='c' && v[4]=='k') return 1;
+    if (n == 4 && v[0]=='f' && v[1]=='l' && v[2]=='e' && v[3]=='x') return 3;
+    if (n == 11 && v[0]=='i' && v[1]=='n' && v[2]=='l' && v[3]=='i' && v[4]=='n' && v[5]=='e' && v[6]=='-' && v[7]=='f' && v[8]=='l' && v[9]=='e' && v[10]=='x') return 3;
+    if (n == 11 && v[0]=='-'&&v[1]=='w'&&v[2]=='e'&&v[3]=='b'&&v[4]=='k'&&v[5]=='i'&&v[6]=='t'&&v[7]=='-'&&v[8]=='f'&&v[9]=='l'&&v[10]=='e'&&v[11]=='x') return 3;
+    if (n == 4 && v[0]=='g' && v[1]=='r' && v[2]=='i' && v[3]=='d') return 6;
     return -1;
 }
 static int css_inline_visibility(const char *attr) {

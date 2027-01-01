@@ -1,4 +1,5 @@
 #include "installer_gui.h"
+#include "lib/i18n/i18n.h"
 #include "instlist.h"
 #include "../../hw/port.h"
 #include "installer.h"
@@ -9,6 +10,9 @@
 #include "../../gui/logo.h"
 #include "../../gui/wm.h"
 #include "../../hw/kbd.h"
+#include "../../lib/sysconfig/sysconf.h"
+
+static const char *L(const char *en, const char *ru){ return sysconf_lang_ru() ? ru : en; }
 
  
 
@@ -327,9 +331,9 @@ static void inst_draw(Window *w, int cx, int cy, int cw, int ch) {
 
      
     logo_draw_tile(x, y + 14, 28, T->tile_bg, T->win_text, T->accent);
-    gfx_draw_string_scaled("Install StrangeOS", x + 44, y + 4, 2, T->win_text);
+    gfx_draw_string_scaled(L("Install StrangeOS","Установка StrangeOS"), x + 44, y + 4, 2, T->win_text);
     y += 48;
-    gfx_draw_string("Choose which partition StrangeOS should use as its root.",
+    gfx_draw_string(L("Choose a partition for StrangeOS. Smooth, simple, safe.","Выберите раздел для StrangeOS. Просто и аккуратно."),
                     x, y, T->win_text_dim);
     y += 24;
 
@@ -351,7 +355,7 @@ static void inst_draw(Window *w, int cx, int cy, int cw, int ch) {
     gfx_fill_rounded_rect(x, y, st->list.w, st->list.h, 6, T->tile_bg);
 
     if (st->pn <= 0) {
-        gfx_draw_string("No partitions found on this disk.", x + 12, y + 14,
+        gfx_draw_string(L("No partitions found on this disk.","Разделы на диске не найдены."), x + 12, y + 14,
                         T->win_text_dim);
     }
 
@@ -389,7 +393,7 @@ static void inst_draw(Window *w, int cx, int cy, int cw, int ch) {
 
         /* role / filesystem / size */
         int cx2 = tx + 150;
-        gfx_draw_string(st->pi[i].is_esp ? "ESP" : "data", cx2, ry + 6, fg);
+        gfx_draw_string(st->pi[i].is_esp ? "ESP" : L("data","данные"), cx2, ry + 6, fg);
         gfx_draw_string(part_fs_name(st->pi[i].fs),
                         cx2 + 46, ry + 6, T->win_text_dim);
         char sz[24];
@@ -401,7 +405,7 @@ static void inst_draw(Window *w, int cx, int cy, int cw, int ch) {
              
             int mw = gfx_string_width("the firmware boots from this partition", 1);
             if (sw + mw + 40 < st->list.w) {
-                gfx_draw_string("the firmware boots from this partition",
+                gfx_draw_string(L("firmware boots from this partition","с этого раздела загружается прошивка"),
                                 x + st->list.w - 16 - mw - sw - 40, ry + 16,
                                 T->win_text_dim);
             }
@@ -427,20 +431,20 @@ static void inst_draw(Window *w, int cx, int cy, int cw, int ch) {
             int dy = ry + row_h - 6;
             gfx_draw_rect(x + 14, dy - 2, st->list.w - 40, 1, T->win_border);
             dy += 4;
-            gfx_draw_string("type:", x + 18, dy, T->win_text_dim);
-            gfx_draw_string(st->pi[i].is_esp ? "EFI System Partition"
-                                             : "StrangeOS data",
+            gfx_draw_string(L("type:","тип:"), x + 18, dy, T->win_text_dim);
+            gfx_draw_string(st->pi[i].is_esp ? L("EFI System Partition","Системный раздел EFI")
+                                             : L("StrangeOS data","Данные StrangeOS"),
                             x + 66, dy, fg);
             dy += 14;
-            gfx_draw_string("contents:", x + 18, dy, T->win_text_dim);
+            gfx_draw_string(L("contents:","содержимое:"), x + 18, dy, T->win_text_dim);
             if (st->pi[i].is_esp)
-                gfx_draw_string("the bootloader (BOOTX64.EFI) and the install record",
+                gfx_draw_string(L("bootloader (BOOTX64.EFI) and install record","загрузчик (BOOTX64.EFI) и запись установки"),
                                 x + 92, dy, fg);
             else if (st->pi[i].is_fat32)
-                gfx_draw_string("a FAT32 volume; the installed system goes here",
+                gfx_draw_string(L("FAT32 volume; the installed system goes here","том FAT32; сюда будет установлена система"),
                                 x + 92, dy, fg);
             else if (st->pi[i].fs == PART_FS_NONE)
-                gfx_draw_string("no filesystem -- not installable yet",
+                gfx_draw_string(L("no filesystem -- not installable yet","нет файловой системы — пока нельзя установить"),
                                 x + 92, dy, T->win_text_dim);
             else {
                  
@@ -478,30 +482,28 @@ static void inst_draw(Window *w, int cx, int cy, int cw, int ch) {
     if (st->phase == PH_DONE) {
         UINT32 col = (st->rc == 0) ? T->accent : RGB(200, 80, 80);
         gfx_draw_string(st->rc == 0
-            ? "Install complete. Reboot to boot the installed partition."
-            : "Install did NOT complete. Nothing on the target was changed.",
+            ? L("Install complete. Reboot to boot the installed partition.","Установка завершена. Перезагрузитесь для запуска установленной системы.")
+            : L("Install did not complete. Nothing on the target was changed.","Установка не завершена. Данные на целевом разделе не изменены."),
             x, y, col);
     } else if (st->pn <= 0) {
-        gfx_draw_string("Nothing to install onto.", x, y, T->win_text_dim);
+        gfx_draw_string(L("Nothing to install onto.","Нет подходящего раздела для установки."), x, y, T->win_text_dim);
     } else if (!row_ok(st, st->sel)) {
-        gfx_draw_string("Select a data partition. The ESP cannot be the root.",
+        gfx_draw_string(L("Select a data partition. The ESP cannot be the root.","Выберите раздел с данными. ESP нельзя использовать как корневой."),
                         x, y, T->win_text_dim);
     } else if (st->phase == PH_CONFIRM) {
-        char msg[96] = "Install into this partition?";
-        gfx_draw_string(msg, x, y, T->accent);
+        gfx_draw_string(L("Ready? Press Install to continue.","Готово? Нажмите «Установить» для продолжения."), x, y, T->accent);
     } else {
-        gfx_draw_string("A partition is selected. Enter installs into it.",
-                        x, y, T->win_text_dim);
+        gfx_draw_string(L("Partition selected. Press Enter or Install.","Раздел выбран. Нажмите Enter или «Установить»."), x, y, T->win_text_dim);
     }
     y += 26;
 
      
     {
         int bh = 32, gap = 8;
-        int wI = btn_w("Install");
-        int wC = btn_w("Create partitions");
-        int wX = btn_w("Close");
-        int wR = btn_w("Restart");
+        int wI = btn_w(L(i18n_t("Install","Установить"),"Установить"));
+        int wC = btn_w(L("Create partitions","Создать разделы"));
+        int wX = btn_w(L(i18n_t("Close","Закрыть"),"Закрыть"));
+        int wR = btn_w(L(i18n_t("Restart","Перезапуск"),"Перезагрузка"));
         int by = cy + ch - pad - bh;
         if (by < y) by = y;
 
@@ -520,15 +522,16 @@ static void inst_draw(Window *w, int cx, int cy, int cw, int ch) {
         if (done) st->btn[B_RESTART] = (Rect){ rx + wX + gap, by, wR, bh, B_RESTART };
         else      st->btn[B_RESTART] = (Rect){ 0, 0, 0, 0, B_RESTART };
 
-        button(T, st->btn[B_INSTALL], "Install", can, 0);
-        button(T, st->btn[B_CREATE],  "Create partitions", can, 1);
-        button(T, st->btn[B_CLOSE],   "Close", 1, 0);
+        button(T, st->btn[B_INSTALL], L(i18n_t("Install","Установить"),"Установить"), can, 0);
+        button(T, st->btn[B_CREATE],  L("Create partitions","Создать разделы"), can, 1);
+        button(T, st->btn[B_CLOSE],   L(i18n_t("Close","Закрыть"),"Закрыть"), 1, 0);
          
-        if (done) button(T, st->btn[B_RESTART], "Restart", 1, 0);
+        if (done) button(T, st->btn[B_RESTART], L(i18n_t("Restart","Перезапуск"),"Перезагрузка"), 1, 0);
     }
 
      
-    gfx_draw_string("Up/Down select  -  Enter install  -  ESC close  -  R restart once installed",
+    gfx_draw_string(L("Up/Down select  -  Enter install  -  ESC close  -  R restart",
+                    "Вверх/Вниз выбор  -  Enter установить  -  ESC закрыть  -  R перезагрузка"),
                     cx + pad, cy + ch - pad + 2, T->win_text_dim);
 }
 

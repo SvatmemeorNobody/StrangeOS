@@ -277,7 +277,7 @@ int superanim_play_login(const SuperAnim *a) {
         gfx_present();
 
         if (t >= dur) break;
-        kernel_stall(16000);
+        { extern void thread_sleep_ms(UINTN ms); thread_sleep_ms(16); }
     }
 
     /* leave fully revealed desktop */

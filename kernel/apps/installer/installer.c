@@ -1,6 +1,7 @@
 #include "installer.h"
 #include "../../lib/fsbrowse/fsbrowse.h"
 #include "../../lib/rtc/rtc.h"
+#include "../../mem/heap.h"
 #include "../../lib/console/fbcon.h"
 #include "installer_gui.h"
 #include "../../hw/kbd.h"
@@ -108,6 +109,40 @@ static int rec_put_u32(char *buf, int n, int bufsz, const char *k, UINT32 v) {
     return rec_put(buf, n, bufsz, k, vbuf);
 }
 
+static int copy_file_fat(Fat32 *src, const char *name, Fat32 *dst){
+    /* find file by name */
+    static Fat32Entry ents[64];
+    int nent = fat32_list(src, src->root_cluster, ents, 64);
+    Fat32Entry *e = 0;
+    for(int i=0;i<nent;i++){
+        const char *a=ents[i].name, *b=name;
+        int ok=1; while(*a || *b){ char ca=*a, cb=*b; if(ca>='a'&&ca<='z') ca-=32; if(cb>='a'&&cb<='z') cb-=32; if(ca!=cb){ok=0;break;} if(*a)a++; if(*b)b++; }
+        if(ok){ e=&ents[i]; break; }
+    }
+    if(!e) return -1;
+    if (e->size == 0 || e->size > 8*1024*1024) return -2;
+    UINT8 *tmp = (UINT8*)kmalloc(e->size);
+    if(!tmp) return -3;
+    UINTN got=0;
+    int r = fat32_read_file(src, e->first_cluster, e->size, tmp, e->size, &got);
+    if(r != 0){ kfree(tmp); return -4; }
+    r = fat32_write_file(dst, dst->root_cluster, name, tmp, e->size);
+    kfree(tmp);
+    return (r==0)?0:-5;
+}
+
+int installer_install_files(UINT32 target_lba){
+    static Fat32 esp, dst;
+    AtaDevice *dev = ata_get(0);
+    if(!dev) return -1;
+    if(installer_mount_esp(&esp, dev) != 0) return -2;
+    if(fat32_mount_at(&dst, dev, target_lba) != 0) return -3;
+    /* best effort: copy kernel files from ESP root */
+    copy_file_fat(&esp, "STRANGEOS.EFI", &dst);
+    copy_file_fat(&esp, "KERNEL.SYS", &dst);
+    return 0;
+}
+
 int installer_write_record(UINT32 lba, const char *scheme, int cleared) {
     static Fat32 esp;
     if (installer_mount_esp(&esp, ata_get(0)) != 0) return -1;
@@ -125,8 +160,12 @@ int installer_write_record(UINT32 lba, const char *scheme, int cleared) {
      
     n = rec_put_u32(buf, n, sizeof(buf), "installed", (UINT32)when);
 
-    return fat32_write_file(&esp, esp.root_cluster, INSTALL_REC_NAME,
+    int w = fat32_write_file(&esp, esp.root_cluster, INSTALL_REC_NAME,
                             buf, (UINT32)n) == 0 ? 0 : -2;
+    if(w==0){
+        installer_install_files(lba);
+    }
+    return w;
 }
 
  

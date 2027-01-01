@@ -1081,6 +1081,35 @@ static int cmd_procession(int argc, char **argv) {
 }
 
  
+static int cmd_updatecfg(int argc, char **argv) {
+    if(argc < 2){ emit("usage: updatecfg status|setkey <key>|clearkey|require-sig on|off|require-checksum on|off|allow-rollback on|off|channel <name>"); return 0; }
+    char v[128]; v[0]=0;
+    if(str_eq(argv[1],"status")){
+        sysconf_get("update_key",v,sizeof(v)); emit(v[0]?"update_key: set":"update_key: (not set)");
+        v[0]=0; sysconf_get("update_require_sig",v,sizeof(v)); emit((v[0]=='1')?"require_sig: on":"require_sig: off");
+        v[0]=0; sysconf_get("update_require_checksum",v,sizeof(v)); emit((v[0]=='1')?"require_checksum: on":"require_checksum: off");
+        v[0]=0; sysconf_get("allow_rollback",v,sizeof(v)); emit((v[0]=='1')?"allow_rollback: on":"allow_rollback: off");
+        v[0]=0; sysconf_get("update_channel",v,sizeof(v)); emit(v[0]?v:"channel: stable");
+        return 0;
+    }
+    if(str_eq(argv[1],"setkey") && argc>=3){ sysconf_set("update_key", argv[2]); emit("update key set"); return 0; }
+    if(str_eq(argv[1],"clearkey")){ sysconf_set("update_key",""); emit("update key cleared"); return 0; }
+    if(str_eq(argv[1],"require-sig") && argc>=3){ sysconf_set("update_require_sig",(argv[2][0]=='o'&&argv[2][1]=='n')?"1":"0"); emit("ok"); return 0; }
+    if(str_eq(argv[1],"require-checksum") && argc>=3){ sysconf_set("update_require_checksum",(argv[2][0]=='o'&&argv[2][1]=='n')?"1":"0"); emit("ok"); return 0; }
+    if(str_eq(argv[1],"allow-rollback") && argc>=3){ sysconf_set("allow_rollback",(argv[2][0]=='o'&&argv[2][1]=='n')?"1":"0"); emit("ok"); return 0; }
+    if(str_eq(argv[1],"channel") && argc>=3){ sysconf_set("update_channel",argv[2]); emit("channel set"); return 0; }
+    emit("usage: updatecfg status|setkey <key>|clearkey|require-sig on|off|require-checksum on|off|allow-rollback on|off|channel <name>");
+    return 0;
+}
+
+static int cmd_lang(int argc, char **argv){
+    extern void kbd_set_lang_ru(int on);
+    extern int sysconf_lang_ru(void);
+    if(argc<2){ emit(sysconf_lang_ru()?"lang: ru":"lang: en"); emit("usage: lang ru|en"); return 0; }
+    if(argv[1][0]=='r' || argv[1][0]=='R'){ sysconf_set("lang","ru"); kbd_set_lang_ru(1); emit("lang: ru (RU/EN layout enabled)"); return 0; }
+    sysconf_set("lang","en"); kbd_set_lang_ru(0); emit("lang: en"); return 0;
+}
+
 static int cmd_theme(int argc, char **argv) {
     const Theme *cur = theme_current();
     if (argc < 2) {
@@ -1671,6 +1700,8 @@ static const SsCmd g_cmd_table[] = {
     {"shutdown", cmd_shutdown, "  shutdown - power off"},
     {"poweroff", cmd_poweroff, 0},
     {"slumber", cmd_slumber, 0},
+    {"lang", cmd_lang, "  lang [ru|en] - set keyboard/UI language"},
+    {"updatecfg", cmd_updatecfg, 0},
     {"theme", cmd_theme, "  theme [name] - show/set theme"},
 
     {"upper", cmd_upper, 0},

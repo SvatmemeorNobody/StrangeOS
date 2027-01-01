@@ -1,4 +1,6 @@
 #include "net.h"
+#include "../fs/fat32.h"
+#include "../lib/fsbrowse/fsbrowse.h"
 #include "tls/tls.h"
 #include "../lib/console/fbcon.h"
 extern UINT64 net_tsc(void);
@@ -61,7 +63,26 @@ static int url_to_ip(const char *host, UINT32 *out) {
 
  
 
-static char g_hdr[2048];       
+static char g_hdr[2048];
+
+typedef struct { char host[96]; char cookie[256]; int used; } HttpCookie;
+static HttpCookie g_cookies[16];
+static int h_ci_eq(const char *a,const char *b){ if(!a||!b) return 0; while(*a&&*b){ char ca=*a,cb=*b; if(ca>='A'&&ca<='Z') ca+=32; if(cb>='A'&&cb<='Z') cb+=32; if(ca!=cb) return 0; a++; b++; } return *a==0&&*b==0; }
+static const char *cookie_get(const char *host){
+    for(int i=0;i<16;i++) if(g_cookies[i].used && h_ci_eq(g_cookies[i].host,host)) return g_cookies[i].cookie;
+    return 0;
+}
+static void cookie_set(const char *host, const char *setc){
+    if(!host||!setc||!*setc) return;
+    char v[256]; int n=0; while(setc[n] && setc[n]!=';' && setc[n]!='\r' && setc[n]!='\n' && n<255){ v[n]=setc[n]; n++; } v[n]=0;
+    if(n<=0) return;
+    int slot=-1;
+    for(int i=0;i<16;i++){ if(g_cookies[i].used && h_ci_eq(g_cookies[i].host,host)){ slot=i; break; } if(slot<0 && !g_cookies[i].used) slot=i; }
+    if(slot<0) slot=0;
+    { char *p=(char*)&g_cookies[slot]; for(unsigned int i=0;i<sizeof(g_cookies[slot]);i++) p[i]=0; } g_cookies[slot].used=1;
+    { int i=0; while(host[i]&&i<95){ g_cookies[slot].host[i]=host[i]; i++; } g_cookies[slot].host[i]=0; }
+    { int i=0; while(v[i]&&i<255){ g_cookies[slot].cookie[i]=v[i]; i++; } g_cookies[slot].cookie[i]=0; }
+}       
 static int  g_status;          
 
 const char *http_last_headers(void) { return g_hdr; }
@@ -206,10 +227,71 @@ static void resolve_loc(const char *base, const char *loc, char *dst, int max) {
 
 int http_get(const char *url, char *out, int out_max, int *out_len) {
     if (out_len) *out_len = 0;
-    if (!net_ready()) return -1;
 
-    char cur[512];
+    char cur[512]; char referer[512]; referer[0]=0;
     { int i = 0; while (url[i] && i < 511) { cur[i] = url[i]; i++; } cur[i] = 0; }
+
+    /* Virtual Kovati.ru store server: serve files straight from the disk image
+     * (/KOVATI/<...>), so no network or host server is required. */
+    {
+        char host[128]; static char vpath[1536]; UINT16 port;
+        if (parse_url(cur, host, sizeof(host), &port, vpath, sizeof(vpath)) == 0) {
+            if ((host[0]=='k'||host[0]=='K') && host[1]=='o' && host[2]=='v' && host[3]=='a' && host[4]=='t' && host[5]=='i') {
+                const char *rest = vpath;
+                if(rest[0]=='/') rest++;
+                if(rest[0]=='s'&&rest[1]=='t'&&rest[2]=='o'&&rest[3]=='r'&&rest[4]=='a'&&rest[5]=='g'&&rest[6]=='e') { rest += 7; if(*rest=='/') rest++; }
+                /* build /KOVATI/<rest> (map index.json -> INDEX.JSON) */
+                char diskpath[512]; int n=0;
+                const char *pref="/KOVATI/"; while(*pref && n<500) diskpath[n++]=*pref++;
+                int i=0; while(rest[i] && n<505){ char c=rest[i++]; if(c=='.') c='.'; diskpath[n++]= (c>='a'&&c<='z')?(c-'a'+'A'):c; } diskpath[n]=0;
+                /* last component uppercase for FAT8.3 file names */
+                for(int k=n-1;k>=0 && diskpath[k]!='/';k--) if(diskpath[k]>='a'&&diskpath[k]<='z') diskpath[k]-=32;
+                extern Fat32 *g_root_fs;
+                extern int fsb_resolve(Fat32*,const char*,UINT32*,char*,int,char*,int);
+                extern int fsb_find(Fat32*,UINT32,const char*,Fat32Entry*);
+                extern int fat32_read_file(Fat32*,UINT32,UINT32,void*,UINTN,UINTN*);
+                if (g_root_fs) {
+                    UINT32 dir; char leaf[64], dc[256];
+                    if (fsb_resolve(g_root_fs, diskpath, &dir, leaf, sizeof(leaf), dc, sizeof(dc)) == 0) {
+                        Fat32Entry e;
+                        int found = fsb_find(g_root_fs, dir, leaf, &e);
+                        if (found != 0) {
+                            /* fuzzy: match 8.3 short names (e.g. APP~1.JSO <- APP.JSON) */
+                            extern int fat32_list(Fat32*, UINT32, Fat32Entry*, int);
+                            static Fat32Entry ents[64];
+                            int n = fat32_list(g_root_fs, dir, ents, 64);
+                            for (int k=0;k<n;k++) {
+                                const char *want=leaf, *nm=ents[k].name;
+                                /* compare first up-to-3 stem chars + ext */
+                                int ok=1;
+                                char a[4],b[4]; int ai=0,bi=0;
+                                while(want[ai] && want[ai]!='.' && ai<3) { a[ai]=want[ai]; if(a[ai]>='a'&&a[ai]<='z')a[ai]-=32; ai++; }
+                                while(nm[bi] && nm[bi]!='.' && nm[bi]!='~' && bi<3) { b[bi]=nm[bi]; if(b[bi]>='a'&&b[bi]<='z')b[bi]-=32; bi++; }
+                                a[ai]=0; b[bi]=0;
+                                if(ai!=bi) ok=0; else for(int q=0;q<ai;q++) if(a[q]!=b[q]) ok=0;
+                                /* extension: find '.' in want, compare 3 chars with entry ext */
+                                if(ok) {
+                                    const char *wd=want; while(*wd && *wd!='.') wd++;
+                                    const char *nd=nm; while(*nd && *nd!='.') nd++;
+                                    if(wd[0] && nd[0]) {
+                                        for(int q=1;q<=3;q++){ char x=wd[q],y=nd[q]; if(x>='a'&&x<='z')x-=32; if(y>='a'&&y<='z')y-=32; if(x!=y){ok=0;break;} }
+                                    }
+                                }
+                                if(ok){ e=ents[k]; found=0; break; }
+                            }
+                        }
+                        if (found == 0) {
+                            UINTN got=0;
+                            int rc = fat32_read_file(g_root_fs, e.first_cluster, e.size, out, (UINTN)out_max-1, &got);
+                            if (rc==0) { out[got]=0; if(out_len)*out_len=(int)got; return 0; }
+                        }
+                    }
+                }
+                return -1; /* store file not found on disk */
+            }
+        }
+    }
+    if (!net_ready()) return -1;
 
     for (int hop = 0; hop < 10; hop++) {
         char host[128];
@@ -239,10 +321,26 @@ int http_get(const char *url, char *out, int out_max, int *out_len) {
     const char *mid = " HTTP/1.1\r\nHost: ";
     for (int i = 0; mid[i]; i++) req[n++] = mid[i];
     for (int i = 0; host[i] && n < 1700; i++) req[n++] = host[i];
+    { const char *ck = cookie_get(host); if(ck && ck[0]){
+        const char *cp="\r\nCookie: "; for(int i=0;cp[i]&&n<1850;i++) req[n++]=cp[i];
+        for(int i=0;ck[i]&&n<1980;i++) req[n++]=ck[i];
+    } }
+    if(referer[0]){
+        const char *rp="\r\nReferer: "; for(int i=0;rp[i]&&n<2000;i++) req[n++]=rp[i];
+        for(int i=0;referer[i]&&n<2040;i++) req[n++]=referer[i];
+    }
      
     const char *end = "\r\nUser-Agent: " NET_UA
-                      "\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                      "\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
                       "\r\nAccept-Language: en-US,en;q=0.9"
+                      "\r\nUpgrade-Insecure-Requests: 1"
+                      "\r\nSec-CH-UA: \"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""
+                      "\r\nSec-CH-UA-Mobile: ?0"
+                      "\r\nSec-CH-UA-Platform: \"Windows\""
+                      "\r\nSec-Fetch-Dest: document"
+                      "\r\nSec-Fetch-Mode: navigate"
+                      "\r\nSec-Fetch-Site: none"
+                      "\r\nSec-Fetch-User: ?1"
                       "\r\nAccept-Encoding: identity"
                       "\r\nConnection: close\r\n\r\n";
     for (int i = 0; end[i] && n < 2040; i++) req[n++] = end[i];
@@ -261,6 +359,7 @@ int http_get(const char *url, char *out, int out_max, int *out_len) {
 
         int body = http_split(out, total);
         if (body < 0) return -13;              /* no complete header block    */
+        { char sc[256]; if(hdr_val(g_hdr,"set-cookie",sc,sizeof(sc)) && sc[0]) cookie_set(host, sc); }
 
         if (g_status >= 300 && g_status < 400) {
             char loc[256];
@@ -269,6 +368,7 @@ int http_get(const char *url, char *out, int out_max, int *out_len) {
                 fbcon_dbg("HTTP: redirect -> ");
                 fbcon_dbg(loc);
                 fbcon_dbg("\n");
+                { int ri=0; while(cur[ri] && ri<511){ referer[ri]=cur[ri]; ri++; } referer[ri]=0; }
                 resolve_loc(cur, loc, cur, (int)sizeof cur);
                 fbcon_dbg("HTTP: resolved -> ");
                 fbcon_dbg(cur);
@@ -286,7 +386,7 @@ int https_get(const char *url, char *out, int out_max, int *out_len) {
     if (out_len) *out_len = 0;
     if (!net_ready()) return -1;
 
-    char cur[512];
+    char cur[512]; char referer[512]; referer[0]=0;
     { int i = 0; while (url[i] && i < 511) { cur[i] = url[i]; i++; } cur[i] = 0; }
 
     for (int hop = 0; hop < 10; hop++) {
@@ -316,10 +416,26 @@ int https_get(const char *url, char *out, int out_max, int *out_len) {
     const char *mid = " HTTP/1.1\r\nHost: ";
     for (int i = 0; mid[i]; i++) req[n++] = mid[i];
     for (int i = 0; host[i] && n < 1700; i++) req[n++] = host[i];
+    { const char *ck = cookie_get(host); if(ck && ck[0]){
+        const char *cp="\r\nCookie: "; for(int i=0;cp[i]&&n<1850;i++) req[n++]=cp[i];
+        for(int i=0;ck[i]&&n<1980;i++) req[n++]=ck[i];
+    } }
+    if(referer[0]){
+        const char *rp="\r\nReferer: "; for(int i=0;rp[i]&&n<2000;i++) req[n++]=rp[i];
+        for(int i=0;referer[i]&&n<2040;i++) req[n++]=referer[i];
+    }
      
     const char *end = "\r\nUser-Agent: " NET_UA
-                      "\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                      "\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"
                       "\r\nAccept-Language: en-US,en;q=0.9"
+                      "\r\nUpgrade-Insecure-Requests: 1"
+                      "\r\nSec-CH-UA: \"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\""
+                      "\r\nSec-CH-UA-Mobile: ?0"
+                      "\r\nSec-CH-UA-Platform: \"Windows\""
+                      "\r\nSec-Fetch-Dest: document"
+                      "\r\nSec-Fetch-Mode: navigate"
+                      "\r\nSec-Fetch-Site: none"
+                      "\r\nSec-Fetch-User: ?1"
                       "\r\nAccept-Encoding: identity"
                       "\r\nConnection: close\r\n\r\n";
     for (int i = 0; end[i] && n < 2040; i++) req[n++] = end[i];
@@ -338,6 +454,7 @@ int https_get(const char *url, char *out, int out_max, int *out_len) {
 
         int body = http_split(out, total);
         if (body < 0) return -13;              /* no complete header block    */
+        { char sc[256]; if(hdr_val(g_hdr,"set-cookie",sc,sizeof(sc)) && sc[0]) cookie_set(host, sc); }
 
         if (g_status >= 300 && g_status < 400) {
             char loc[256];
@@ -346,6 +463,7 @@ int https_get(const char *url, char *out, int out_max, int *out_len) {
                 fbcon_dbg("HTTPS: redirect -> ");
                 fbcon_dbg(loc);
                 fbcon_dbg("\n");
+                { int ri=0; while(cur[ri] && ri<511){ referer[ri]=cur[ri]; ri++; } referer[ri]=0; }
                 resolve_loc(cur, loc, cur, (int)sizeof cur);
                 fbcon_dbg("HTTPS: resolved -> ");
                 fbcon_dbg(cur);

@@ -797,15 +797,25 @@ static int ed_open(EdState *st, const char *path) {
     st->len = w;
     st->buf[st->len] = 0;
 
+    if(!found){
+        st->len = 0; st->buf[0]=0;
+        ed_reindex(st); ed_reset_view(st); ed_undo_reset(st); ed_sel_clear(st);
+        st->dirty = 0;
+        st->path[0]=0; st->has_path = 0;
+        st->diag_dirty = 1;
+        ed_set_status(st, "Error Finding File");
+        return -1;
+    }
+
     ed_reindex(st);
     ed_reset_view(st);
     ed_undo_reset(st);
     ed_sel_clear(st);
     st->dirty = 0;
-    ed_strcpy(st->path, ED_PATH_MAX, found ? realpath : path);
+    ed_strcpy(st->path, ED_PATH_MAX, realpath);
     st->has_path = 1;
     st->diag_dirty = 1;
-    ed_set_status(st, found ? "opened" : "new file");
+    ed_set_status(st, "opened");
     return 0;
 }
 

@@ -7,6 +7,8 @@ void kbd_init(void);
 
  
 int  kbd_read_key(EFI_INPUT_KEY *out);
+void kbd_set_lang_ru(int on);
+int  kbd_lang_ru(void);
 
  
 int  kbd_mod_shift(void);

@@ -47,6 +47,8 @@ OBJS = boot/boot.o \
        kernel/hw/ata.o \
        kernel/hw/ahci.o \
        kernel/hw/hda.o \
+      kernel/hw/ac97.o \
+      kernel/hw/hwdetect.o \
        kernel/lib/console/fbcon.o \
        kernel/lib/gop/gop.o \
        kernel/lib/font/font8x8.o \
@@ -67,6 +69,7 @@ OBJS = boot/boot.o \
        kernel/apps/strangeshell/strangeshell.o \
        kernel/apps/strangeshell/ss_cmds.o \
        kernel/apps/settings/settings.o \
+      kernel/apps/updater/updater.o \
        kernel/hw/kbd.o \
        kernel/net/dhcp.o \
        kernel/net/netcfg.o \
@@ -83,8 +86,11 @@ OBJS = boot/boot.o \
        kernel/exec/wemu.o \
        kernel/exec/run_stub.o \
        kernel/apps/layermgr/layermgr.o \
+       kernel/apps/appempire/appempire.o \
+       kernel/apps/selfwin/selfwin.o \
        kernel/apps/lemumgr/lemumgr.o \
        kernel/apps/editor/editor.o \
+       kernel/apps/office/office.o \
        kernel/apps/editor/edlex.o \
        kernel/apps/editor/filetree.o \
        kernel/apps/editor/terminal.o \
@@ -113,6 +119,7 @@ OBJS = boot/boot.o \
       kernel/fs/sfs.o \
       kernel/lib/driver/driver.o \
       kernel/lib/sysconfig/sysconf.o \
+      kernel/lib/i18n/i18n.o \
       kernel/apps/installer/installer.o \
       kernel/apps/installer/installer_gui.o \
        kernel/net/tls/trust_anchors.o \
@@ -339,6 +346,9 @@ endif
 	@mmd -i disk.img@@$$(( $(DATA_LBA) * 512 )) ::/CCINC 2>/dev/null || true
 	@mcopy -i disk.img@@$$(( $(DATA_LBA) * 512 )) userland/cc/include/*.h ::/CCINC
 	@mcopy -i disk.img@@$$(( $(DATA_LBA) * 512 )) userland/cc/test/hello.c ::/HELLO.C
+	@mcopy -i disk.img@@$$(( $(DATA_LBA) * 512 )) STRANGEOS_TEST.PDF ::/TEST.PDF 2>/dev/null || true
+	@mcopy -i disk.img@@$$(( $(DATA_LBA) * 512 )) DEMO.CSV ::/DEMO.CSV 2>/dev/null || true
+	@mcopy -i disk.img@@$$(( $(DATA_LBA) * 512 )) DEMO.SLD ::/DEMO.SLD 2>/dev/null || true
 	@mmd -i disk.img@@$$(( $(DATA_LBA) * 512 )) ::/THEMES 2>/dev/null || true
 	@python3 tools/stac.py themes/paper_login_fold.sta --builtin paper_fold_login --duration 500 --frames 36
 	@mcopy -i disk.img@@$$(( $(DATA_LBA) * 512 )) themes/midnight_mac.sth  ::/THEMES/MIDNIGHT.STH
@@ -361,11 +371,29 @@ endif
 	@mmd -i disk.img@@$$(( $(DATA_LBA) * 512 )) ::/HOME 2>/dev/null || true
 	@mcopy -i disk.img@@$$(( $(DATA_LBA) * 512 )) userland/mysti_home/hi.html ::/HOME/HI.HTML
 	@echo "  IMG  ::/MYSTI/WELCOME.HTML ::/MYSTI/GUIDE.HTML ::/MYSTI/CSS.HTML ::/MYSTI/VISUAL.HTML ::/MYSTI/BOXES.HTML ::/MYSTI/CSS2.HTML ::/MYSTI/LOGO.HTML ::/MYSTI/TETRIS.HTML"
-	@for f in hello.self gamecenter.self pong.self snake.self tetris.self asm.self imgview.self notepad.self xclock.self; do \
-		[ -e "userland/$$f" ] || continue; \
-		mcopy -i disk.img@@$$(( $(DATA_LBA) * 512 )) "userland/$$f" ::/$$f || exit 1; \
-		echo "  IMG  ::/$$f"; \
-	done
+	@echo "  IMG  bundled standalone .self apps skipped (use App Empire /KOVATI)"
+	@echo "  IMG  virtual AppEmpire store (Kovati.ru/storage) -> /KOVATI"
+	@mmd -i disk.img@@$$(( $(DATA_LBA) * 512 )) ::/KOVATI 2>/dev/null || true
+	@if [ -d ~/strangeos/appempire/storage ]; then \
+		for d in ~/strangeos/appempire/storage/*/; do \
+			[ -d "$$d" ] || continue; \
+			id=$$(basename "$$d"); \
+			mmd -i disk.img@@$$(( $(DATA_LBA) * 512 )) "::/KOVATI/$$id" 2>/dev/null || true; \
+			for f in "$$d"*; do \
+				[ -f "$$f" ] || continue; \
+				base=$$(basename "$$f"); \
+				case "$$base" in \
+					app.json)   dest=APP.JSON;; \
+					README.txt) dest=README.TXT;; \
+					*.BMP|*.bmp) dest=ICON.BMP;; \
+					APP.SELF|*.self) dest=APP.SELF;; \
+					*) dest=$$(echo "$$base" | tr 'a-z' 'A-Z' | cut -c1-8);; \
+				esac; \
+				mcopy -o -i disk.img@@$$(( $(DATA_LBA) * 512 )) "$$f" "::/KOVATI/$$id/$$dest" || exit 1; \
+			done; \
+		done; \
+		mcopy -o -i disk.img@@$$(( $(DATA_LBA) * 512 )) ~/strangeos/appempire/storage/index.json "::/KOVATI/INDEX.JSON" 2>/dev/null || true; \
+	fi
 	@mmd -i disk.img@@$$(( $(DATA_LBA) * 512 )) ::/LAYERS 2>/dev/null || true
 	@mmd -i disk.img@@$$(( $(DATA_LBA) * 512 )) ::/LAYERS/LEMU 2>/dev/null || true
 	@if [ -f userland/test_elf.c ]; then \
@@ -447,6 +475,8 @@ endif
 # bit 0 as 0, and only one of them accepts the write. See paging.c.
 run: all
 	$(RUNHDR)
+	@mkdir -p ~/strangeos/appempire/storage
+	@echo "[VIRT] AppEmpire virtual store served from disk image (/KOVATI) - no host server needed"
 	qemu-system-x86_64 \
 		-enable-kvm \
 		-cpu host \

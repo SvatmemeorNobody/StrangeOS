@@ -1,4 +1,5 @@
 #include "lemumgr.h"
+#include "lib/i18n/i18n.h"
 #include "../../kernel.h"
 #include "../../lib/gfx/gfx.h"
 #include "../../lib/theme/theme.h"
@@ -158,8 +159,8 @@ static void lm_draw(Window *w, int x, int y, int ww, int hh){
     gfx_draw_string("/LAYERS/LEMU", x+120, yy+34, T->win_text);
     gfx_draw_string("Dyn libs", x+28, yy+56, T->win_text_dim);
     gfx_draw_string("Download once from GitHub repo (internet only)", x+120, yy+56, T->win_text);
-    gfx_draw_string("Status", x+28, yy+78, T->win_text_dim);
-    gfx_draw_string(st->status[0]?st->status:"Ready", x+120, yy+78, st->busy?T->accent:T->win_text);
+    gfx_draw_string(i18n_t("Status","Статус"), x+28, yy+78, T->win_text_dim);
+    gfx_draw_string(st->status[0]?st->status:i18n_t("Ready","Готово"), x+120, yy+78, st->busy?T->accent:T->win_text);
 
     yy += 126;
     st->btn_dl = (Rect){x+16, yy, 260, 36, 0};
@@ -168,7 +169,7 @@ static void lm_draw(Window *w, int x, int y, int ww, int hh){
     gfx_draw_string("Download Dynamic Libraries", st->btn_dl.x+18, st->btn_dl.y+11, st->busy?T->win_text_dim:T->panel_bg);
     gfx_fill_rounded_rect(st->btn_refresh.x, st->btn_refresh.y, st->btn_refresh.w, st->btn_refresh.h, 8, T->tile_bg);
     gfx_draw_rect(st->btn_refresh.x, st->btn_refresh.y, st->btn_refresh.w, st->btn_refresh.h, T->win_border);
-    gfx_draw_string("Refresh", st->btn_refresh.x+34, st->btn_refresh.y+11, T->win_text);
+    gfx_draw_string(i18n_t("Refresh","Обновить"), st->btn_refresh.x+34, st->btn_refresh.y+11, T->win_text);
 
     yy += 52;
     gfx_draw_string(st->detail, x+16, yy, T->win_text_dim);

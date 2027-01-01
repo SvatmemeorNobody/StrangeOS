@@ -5,7 +5,15 @@
 #include "wm.h"
 #include "../kernel.h"
 #include "../lib/gfx/gfx.h"
+#include "../lib/i18n/i18n.h"
 #include "../lib/theme/theme.h"
+#include "../lib/version.h"
+#include "../lib/sysconfig/sysconf.h"
+#include "../fs/fat32.h"
+#include "../lib/img/img.h"
+extern Fat32 *g_root_fs;
+
+
 #include "../lib/sysconfig/sysconf.h"
 #include "../lib/console/fbcon.h"
 #include "../lib/rtc/rtc.h"
@@ -21,7 +29,8 @@
 
 typedef enum {
     F_DESK_THISPC = 0, F_DESK_RECYCLE, F_DESK_LAYERS, F_DESK_SHELL,
-    F_DESK_EDITOR, F_DESK_MYSTI, F_DESK_SETTINGS,
+    F_DESK_EDITOR, F_DESK_MYSTI, F_DESK_SETTINGS, F_DESK_APPEMPIRE,
+    F_DESK_WRITER, F_DESK_SHEETS, F_DESK_SLIDES, F_DESK_MAIL, F_DESK_CALENDAR,
     F_TASK_START, F_TASK_SEARCH, F_TASK_SHELL, F_TASK_SETTINGS,
     F_COUNT
 } FocusId;
@@ -91,32 +100,32 @@ struct MenuItem {
 };
 
  
-static const MenuItem submenu_settings[] = {
+static MenuItem submenu_settings[] = {
     { "Personalization", CTX_SET_PERSONALIZE, 0, 0 },
     { "System",          CTX_SET_SYSTEM,      0, 0 },
     { "About",           CTX_ABOUT,           0, 0 },
 };
 
-static const MenuItem submenu_theme[] = {
+static MenuItem submenu_theme[] = {
     { "Default",    CTX_THEME_WIN11,  0, 0 },
     { "Ubuntu",     CTX_THEME_UBUNTU, 0, 0 },
     { "Dark",       CTX_THEME_DARK,   0, 0 },
     { "Cycle next", CTX_THEME_CYCLE,  0, 0 },
 };
 
-static const MenuItem desktop_menu[] = {
+static MenuItem desktop_menu[] = {
     { "Refresh",          CTX_REFRESH,  0,             0 },
     { "Change theme",     CTX_NONE,     submenu_theme, 4 },
     { "Open Terminal",    CTX_TERMINAL, 0,             0 },
     { "Settings",         CTX_NONE,     submenu_settings, 3 },
 };
 
-static const MenuItem icon_menu[] = {
+static MenuItem icon_menu[] = {
     { "Open",       CTX_OPEN,  0, 0 },
     { "Properties", CTX_ABOUT, 0, 0 },
 };
 
-static const MenuItem power_menu[] = {
+static MenuItem power_menu[] = {
     { "Lock",     CTX_LOCK,     0, 0 },
     { "Reboot",   CTX_REBOOT,   0, 0 },
     { "Shutdown", CTX_SHUTDOWN, 0, 0 },
@@ -135,6 +144,24 @@ static int       g_ctx_target_focus = -1;
 
 static void menu_close_all(void) { g_menu_depth = 0; }
 
+static void menu_localize(void){
+    submenu_settings[0].label = i18n_t("Display","Экран");
+    submenu_settings[1].label = i18n_t("System","Система");
+    submenu_settings[2].label = i18n_t("About","О системе");
+    submenu_theme[0].label = i18n_t("Default","Стандартная");
+    submenu_theme[1].label = i18n_t("Ubuntu","Ubuntu");
+    submenu_theme[2].label = i18n_t("Dark","Тёмная");
+    submenu_theme[3].label = i18n_t("Cycle next","Следующая");
+    desktop_menu[0].label = i18n_t("Refresh","Обновить");
+    desktop_menu[1].label = i18n_t("Change theme","Сменить тему");
+    desktop_menu[2].label = i18n_t("Open Terminal","Открыть терминал");
+    desktop_menu[3].label = i18n_t("Settings","Настройки");
+    icon_menu[0].label = i18n_t("Open","Открыть");
+    icon_menu[1].label = i18n_t("Properties","Свойства");
+    power_menu[0].label = i18n_t("Lock","Блокировка");
+    power_menu[1].label = i18n_t("Reboot","Перезагрузка");
+    power_menu[2].label = i18n_t("Shutdown","Выключение");
+}
 static void menu_calc(MenuLevel *m) {
     m->w = CTX_WIDTH;
     m->h = CTX_PAD * 2 + m->n_items * CTX_ITEM_H;
@@ -432,6 +459,82 @@ static void label_on_wall(const char *s,int cx,int y){
 }
 
  
+typedef struct { char name[32]; char exec[96]; char icon[96]; UINT32 *px; int iw,ih; int used; } DeskShortcut;
+static DeskShortcut g_dsk[8];
+static int g_dsk_n = 0;
+static int g_dsk_loaded = 0;
+
+static void dsk_trim(char *s){ int i=0; while(s[i]==' '||s[i]=='\t'||s[i]=='\r'||s[i]=='\n') i++; if(i){ int j=0; while(s[i]) s[j++]=s[i++]; s[j]=0; } int l=0; while(s[l]) l++; while(l>0 && (s[l-1]==' '||s[l-1]=='\t'||s[l-1]=='\r'||s[l-1]=='\n')) s[--l]=0; }
+static int dsk_ends_dsk(const char *s){ int l=0; while(s[l]) l++; if(l<4) return 0; char a=s[l-4],b=s[l-3],c=s[l-2],d=s[l-1]; if(a!='.')return 0; if(b>='a')b-=32; if(c>='a')c-=32; if(d>='a')d-=32; return b=='D'&&c=='S'&&d=='K'; }
+static void dsk_cpy(char *d,int n,const char *s){ int i=0; if(!s)s=""; while(s[i]&&i<n-1){d[i]=s[i];i++;} d[i]=0; }
+
+static void dsk_load_icon(DeskShortcut *d){
+    d->px=0; d->iw=d->ih=0; if(!d->icon[0]||!g_root_fs) return;
+    const char *p=d->icon; if(p[0]=='/') p++;
+    UINT32 dir=g_root_fs->root_cluster; char leaf[64]; leaf[0]=0;
+    char tmp[96]; dsk_cpy(tmp,sizeof(tmp),p);
+    char *seg=tmp;
+    while(*seg){
+        char *sl=seg; while(*sl && *sl!='/') sl++; char c=*sl; *sl=0;
+        if(c=='/' && sl[1]){
+            UINT32 nxt=fat32_lookup(g_root_fs,dir,seg);
+            if(!nxt) return; dir=nxt; seg=sl+1; continue;
+        }
+        dsk_cpy(leaf,sizeof(leaf),seg); break;
+    }
+    if(!leaf[0]) return;
+    extern void *kmalloc(UINTN size); extern void kfree(void *p);
+    Fat32Entry *ents=(Fat32Entry*)kmalloc(sizeof(Fat32Entry)*32); if(!ents) return;
+    int cnt=fat32_list(g_root_fs,dir,ents,32);
+    for(int i=0;i<cnt;i++){
+        const char *a=ents[i].name,*b=leaf; int ok=1; while(*a||*b){ char ca=*a,cb=*b; if(ca>='a'&&ca<='z')ca-=32; if(cb>='a'&&cb<='z')cb-=32; if(ca!=cb){ok=0;break;} if(*a)a++; if(*b)b++; }
+        if(!ok || (ents[i].attr&0x10) || ents[i].size==0 || ents[i].size>256*1024) continue;
+        UINT8 *buf=(UINT8*)kmalloc(ents[i].size); if(!buf) { kfree(ents); return; }
+        UINTN rd=0; if(fat32_read_file(g_root_fs,ents[i].first_cluster,ents[i].size,buf,ents[i].size,&rd)!=0){kfree(buf);kfree(ents);return;}
+        Img im; im.px=0; im.w=0; im.h=0;
+        if(img_decode(buf,(int)rd,&im)==0 && im.px && im.w>0 && im.h>0){
+            d->px=im.px; d->iw=im.w; d->ih=im.h;
+        } else {
+            img_free(&im);
+        }
+        kfree(buf); kfree(ents); return;
+    }
+    kfree(ents);
+}
+
+static void desktop_load_shortcuts(void){
+    if(g_dsk_loaded) return; g_dsk_loaded=1; g_dsk_n=0; if(!g_root_fs) return;
+    UINT32 dir=fat32_lookup(g_root_fs,g_root_fs->root_cluster,"DESKTOP");
+    if(!dir) return;
+    extern void *kmalloc(UINTN size); extern void kfree(void *p);
+    Fat32Entry *ents=(Fat32Entry*)kmalloc(sizeof(Fat32Entry)*32); if(!ents) return;
+    int cnt=fat32_list(g_root_fs,dir,ents,32);
+    for(int i=0;i<cnt && g_dsk_n<8;i++){
+        if(ents[i].attr&0x10) continue;
+        if(!dsk_ends_dsk(ents[i].name)) continue;
+        if(ents[i].size==0 || ents[i].size>1024) continue;
+        extern void *kmalloc(UINTN size); extern void kfree(void *p);
+        char *buf=(char*)kmalloc(ents[i].size+1); if(!buf) continue;
+        UINTN rd=0; if(fat32_read_file(g_root_fs,ents[i].first_cluster,ents[i].size,buf,ents[i].size,&rd)!=0){kfree(buf);continue;}
+        buf[rd]=0;
+        DeskShortcut *d=&g_dsk[g_dsk_n]; d->name[0]=d->exec[0]=d->icon[0]=0; d->px=0; d->iw=d->ih=0; d->used=1;
+        char *line=buf;
+        while(*line){
+            char *nl=line; while(*nl && *nl!='\n') nl++; char cc=*nl; *nl=0;
+            char *eq=line; while(*eq && *eq!='=') eq++;
+            if(*eq=='='){ *eq=0; char *k=line,*v=eq+1; dsk_trim(k); dsk_trim(v);
+                if((k[0]=='n'||k[0]=='N')) dsk_cpy(d->name,sizeof(d->name),v);
+                else if((k[0]=='e'||k[0]=='E')) dsk_cpy(d->exec,sizeof(d->exec),v);
+                else if((k[0]=='i'||k[0]=='I')) dsk_cpy(d->icon,sizeof(d->icon),v);
+            }
+            if(cc==0) break; line=nl+1;
+        }
+        kfree(buf);
+        if(d->name[0] && d->exec[0]){ dsk_load_icon(d); g_dsk_n++; }
+    }
+    kfree(ents);
+}
+
 static void draw_desktop_icons(void){
     const Theme *T=theme_current();
     Rect *pc=&g_items[F_DESK_THISPC];
@@ -440,15 +543,15 @@ static void draw_desktop_icons(void){
     Rect *sh=&g_items[F_DESK_SHELL];
     Rect *ed=&g_items[F_DESK_EDITOR];
     icon_draw(ICON_FOLDER,  pc->x+pc->w/2, pc->y+pc->h/2-14, 48, T->accent, T->accent);
-    label_on_wall("Files",        pc->x+pc->w/2, pc->y+pc->h-22);
+    label_on_wall(i18n_t("Files","Файлы"),        pc->x+pc->w/2, pc->y+pc->h-22);
     icon_draw(ICON_RECYCLE, rec->x+rec->w/2, rec->y+rec->h/2-14, 44, T->accent, T->accent);
-    label_on_wall("Recycle Bin",  rec->x+rec->w/2, rec->y+rec->h-22);
+    label_on_wall(i18n_t("Recycle Bin","Корзина"),  rec->x+rec->w/2, rec->y+rec->h-22);
     icon_draw(ICON_CIRCLE, eg->x+eg->w/2, eg->y+eg->h/2-14, 44, T->accent, T->accent);
-    label_on_wall("Layer Manager", eg->x+eg->w/2, eg->y+eg->h-22);
+    label_on_wall(i18n_t("Layer Manager","Слои"), eg->x+eg->w/2, eg->y+eg->h-22);
     icon_draw(ICON_SHELL,   sh->x+sh->w/2, sh->y+sh->h/2-14, 44, T->accent, T->accent);
     label_on_wall("StrangeShell", sh->x+sh->w/2, sh->y+sh->h-22);
     icon_draw(ICON_DOC, ed->x+ed->w/2, ed->y+ed->h/2-14, 44, T->accent, T->accent);
-    label_on_wall("Editor", ed->x+ed->w/2, ed->y+ed->h-22);
+    label_on_wall(i18n_t("Editor","Редактор"), ed->x+ed->w/2, ed->y+ed->h-22);
 
      
     Rect *my=&g_items[F_DESK_MYSTI];
@@ -456,7 +559,63 @@ static void draw_desktop_icons(void){
     label_on_wall("Mysti", my->x+my->w/2, my->y+my->h-22);
     Rect *se=&g_items[F_DESK_SETTINGS];
     icon_draw(ICON_SETTINGS, se->x+se->w/2, se->y+se->h/2-14, 44, T->accent, T->accent);
-    label_on_wall("Settings", se->x+se->w/2, se->y+se->h-22);
+    label_on_wall(i18n_t("Settings","Настройки"), se->x+se->w/2, se->y+se->h-22);
+    Rect *ae=&g_items[F_DESK_APPEMPIRE];
+    icon_draw(ICON_STORE, ae->x+ae->w/2, ae->y+ae->h/2-14, 44, T->accent, T->accent);
+    label_on_wall("App Empire", ae->x+ae->w/2, ae->y+ae->h-22);
+    /* Right side: StrangeOffice + Mail (own logos) */
+    { Rect *r = &g_items[F_DESK_WRITER];
+      int ix=r->x+r->w/2, iy=r->y+r->h/2-14;
+      /* StrangeOffice logo: stacked sheets */
+      gfx_fill_rounded_rect(ix-18, iy-18, 36, 42, 4, RGB(40,110,220));
+      gfx_fill_rect(ix-10, iy-8, 20, 2, RGB(220,235,255));
+      gfx_fill_rect(ix-10, iy-2, 20, 2, RGB(220,235,255));
+      gfx_fill_rect(ix-10, iy+4, 14, 2, RGB(220,235,255));
+      gfx_fill_rounded_rect(ix-10, iy-24, 28, 12, 3, RGB(90,170,255));
+      gfx_draw_string("SO", ix-8, iy-22, RGB(255,255,255));
+      label_on_wall("StrangeOffice", r->x+r->w/2, r->y+r->h-22);
+    }
+    { Rect *r = &g_items[F_DESK_MAIL];
+      int ix=r->x+r->w/2, iy=r->y+r->h/2-14;
+      /* Mail logo: envelope */
+      gfx_fill_rounded_rect(ix-22, iy-14, 44, 30, 4, RGB(240,245,250));
+      gfx_draw_rect(ix-22, iy-14, 44, 30, RGB(60,120,200));
+      gfx_fill_rect(ix-20, iy-12, 40, 2, RGB(60,120,200));
+      gfx_fill_rect(ix-2, iy-10, 4, 12, RGB(80,150,220));
+      gfx_fill_rect(ix-12, iy+2, 24, 2, RGB(60,120,200));
+      label_on_wall(i18n_t("Mail","Почта"), r->x+r->w/2, r->y+r->h-22);
+    }
+    /* .DSK shortcuts from /DESKTOP */
+    desktop_load_shortcuts();
+    for(int i=0;i<g_dsk_n;i++){
+        int col=2 + i/6; int row=i%6;
+        int sx0=24 + (96+28)*col; int sy0=20 + row*(92+12);
+        DeskShortcut *d=&g_dsk[i];
+        if(d->px && d->iw>0 && d->ih>0){
+            int dw=44, dh=44;
+            int ox=sx0+48-dw/2, oy=sy0+32-dh/2;
+            for(int yy=0; yy<dh; yy++){
+                int syy = yy * d->ih / dh;
+                for(int xx=0; xx<dw; xx++){
+                    int sxx = xx * d->iw / dw;
+                    UINT32 px = d->px[syy*d->iw + sxx];
+                    UINT8 a=(px>>24)&0xFF;
+                    if(a<8) continue;
+                    if(a>247) { gfx_put_pixel(ox+xx, oy+yy, px&0x00FFFFFF); }
+                    else {
+                        UINT32 dst=gfx_get_pixel(ox+xx,oy+yy);
+                        UINT8 rr=((px>>16)&0xFF)*a/255 + ((dst>>16)&0xFF)*(255-a)/255;
+                        UINT8 gg=((px>>8)&0xFF)*a/255 + ((dst>>8)&0xFF)*(255-a)/255;
+                        UINT8 bb=(px&0xFF)*a/255 + (dst&0xFF)*(255-a)/255;
+                        gfx_put_pixel(ox+xx,oy+yy, RGB(rr,gg,bb));
+                    }
+                }
+            }
+        } else {
+            icon_draw(ICON_DOC, sx0+48, sy0+32, 44, T->accent, T->accent);
+        }
+        label_on_wall(d->name, sx0+48, sy0+70);
+    }
 }
 
  
@@ -466,7 +625,7 @@ static UINT32 g_under[DSK_TILE_W * DSK_TILE_H];
 
 static void draw_focus_desktop(void){
     if (g_start_open || wm_count() || g_menu_depth) return;
-    if (g_focus > F_DESK_SETTINGS) return;
+    if (g_focus > F_DESK_CALENDAR) return;
     const Theme *T=theme_current();
     Rect *r=&g_items[g_focus];
 
@@ -481,14 +640,20 @@ static void draw_focus_desktop(void){
     if (save_ok) gfx_save_region(bx, by, bw, bh, g_under);
     gfx_fill_rounded_rect(r->x-2,r->y-2,r->w+4,r->h+4,8,T->tile_focus);
     int cx=r->x+r->w/2, cy=r->y+r->h/2-14;
-    const char *lbl="This PC"; IconKind k=ICON_PC;
-    if      (g_focus==F_DESK_THISPC) {k=ICON_FOLDER;  lbl="Files";}
-    else if (g_focus==F_DESK_RECYCLE){k=ICON_RECYCLE; lbl="Recycle Bin";}
-    else if (g_focus==F_DESK_LAYERS) {k=ICON_CIRCLE;    lbl="Layer Manager";}
+    const char *lbl=i18n_t("This PC","Этот ПК"); IconKind k=ICON_PC;
+    if      (g_focus==F_DESK_THISPC) {k=ICON_FOLDER;  lbl=i18n_t("Files","Файлы");}
+    else if (g_focus==F_DESK_RECYCLE){k=ICON_RECYCLE; lbl=i18n_t("Recycle Bin","Корзина");}
+    else if (g_focus==F_DESK_LAYERS) {k=ICON_CIRCLE;    lbl=i18n_t("Layer Manager","Слои");}
     else if (g_focus==F_DESK_SHELL)  {k=ICON_SHELL;   lbl="StrangeShell";}
-    else if (g_focus==F_DESK_EDITOR) {k=ICON_DOC;     lbl="Editor";}
+    else if (g_focus==F_DESK_EDITOR) {k=ICON_DOC;     lbl=i18n_t("Editor","Редактор");}
     else if (g_focus==F_DESK_MYSTI)  {k=ICON_MYSTI;  lbl="Mysti";}
-    else if (g_focus==F_DESK_SETTINGS){k=ICON_SETTINGS; lbl="Settings";}
+    else if (g_focus==F_DESK_SETTINGS){k=ICON_SETTINGS; lbl=i18n_t("Settings","Настройки");}
+    else if (g_focus==F_DESK_APPEMPIRE){k=ICON_STORE; lbl="App Empire";}
+    else if (g_focus==F_DESK_WRITER){k=ICON_DOC; lbl="StrangeOffice";}
+    else if (g_focus==F_DESK_SHEETS){k=ICON_DOC; lbl=i18n_t("Sheets","Таблицы");}
+    else if (g_focus==F_DESK_SLIDES){k=ICON_DOC; lbl=i18n_t("Slides","Слайды");}
+    else if (g_focus==F_DESK_MAIL){k=ICON_CIRCLE; lbl=i18n_t("Mail","Почта");}
+    else if (g_focus==F_DESK_CALENDAR){k=ICON_CIRCLE; lbl=i18n_t("Calendar","Календарь");}
     icon_draw(k,cx,cy,(g_focus==F_DESK_THISPC)?48:44,T->panel_text,T->accent);
     label_on_wall(lbl, r->x+r->w/2, r->y+r->h-22);
 
@@ -541,8 +706,19 @@ static void fmt_time(char *out, int outsz, const RtcTime *t) {
 static void draw_taskbar_win11(void){
     const Theme *T=theme_current();
     int w=gfx_width(), tby=taskbar_y(), tbh=taskbar_h();
-    gfx_fill_rect(0,tby,w,tbh,T->taskbar_bg);
-    gfx_fill_rect(0,tby,w,taskbar_bh(),T->taskbar_bd);
+    int glass = sysconf_get_int("ui_glass", 0);
+    UINT32 bg = T->taskbar_bg;
+    if (glass) {
+        /* "liquid glass": lighten bg and add highlight for translucent feel */
+        UINT32 r=(bg>>16)&0xFF, g=(bg>>8)&0xFF, b=(bg)&0xFF;
+        bg = RGB((int)((r*2 + 255)/3), (int)((g*2 + 255)/3), (int)((b*2 + 255)/3));
+        gfx_fill_rect(0,tby,w,tbh,bg);
+        gfx_fill_rect(0,tby,w,1,RGB(255,255,255));
+        gfx_fill_rect(0,tby+1,w,1,RGB(210,225,255));
+    } else {
+        gfx_fill_rect(0,tby,w,tbh,bg);
+        gfx_fill_rect(0,tby,w,taskbar_bh(),T->taskbar_bd);
+    }
 
      
 
@@ -706,11 +882,21 @@ static void draw_taskbar(void){
  
  
 static const struct { const char *name; IconKind icon; } g_start_app_names[START_APPS] = {
-    {"Layer Manager", ICON_CIRCLE},{"Editor",ICON_DOC},{"Excel",ICON_DOC},{"PowerPoint",ICON_DOC},
-    {"Mail",ICON_CIRCLE},{"Photos",ICON_CIRCLE},{"Store",ICON_STORE},{"Music",ICON_CIRCLE},
-    {"Calendar",ICON_CIRCLE},{"StrangeShell",ICON_SHELL},{"Settings",ICON_SETTINGS},{"Files",ICON_FOLDER},
-    {"Install",ICON_STORE},{"Mysti",ICON_STORE},
+    {"StrangeOffice", ICON_DOC},{"Mail",ICON_CIRCLE},{"Layer Manager", ICON_CIRCLE},{"Editor",ICON_DOC},
+    {"App Empire",ICON_STORE},{"StrangeShell",ICON_SHELL},{"Settings",ICON_SETTINGS},{"Files",ICON_FOLDER},
+    {"Mysti",ICON_STORE},{"Calendar",ICON_CIRCLE},{"Notes",ICON_DOC},{"PDF Viewer",ICON_DOC},
+    {"Sheets",ICON_DOC},{"Slides",ICON_DOC},
 };
+static const char *start_name_ru(int i){
+    static const char *ru[START_APPS] = {
+        "StrangeOffice","Почта","Слои","Редактор",
+        "App Empire","Терминал","Настройки","Файлы",
+        "Mysti","Календарь","Заметки","PDF",
+        "Таблицы","Слайды"
+    };
+    if(i<0||i>=START_APPS) return "";
+    return sysconf_lang_ru() ? ru[i] : g_start_app_names[i].name;
+}
 
  
 _Static_assert(sizeof(g_start_app_names) / sizeof(g_start_app_names[0]) == START_APPS,
@@ -721,7 +907,7 @@ _Static_assert(sizeof(g_start_app_names) / sizeof(g_start_app_names[0]) == START
 
 static void startmenu_layout(void){
     int w=gfx_width(), tb_top=taskbar_y();
-    int pw=640, ph=640;
+    int pw=700, ph=700;
     if (pw>w-40) pw=w-40;
     if (ph>tb_top-20) ph=tb_top-20;
     int px=(w-pw)/2, py=tb_top-ph-8;
@@ -758,7 +944,15 @@ static void draw_startmenu(void){
         gfx_fill_rounded_rect(p->x-T->border_size, p->y-T->border_size,
                               p->w+2*T->border_size, p->h+2*T->border_size,
                               r+T->border_size, T->panel_bd);
-    gfx_fill_rounded_rect(p->x,p->y,p->w,p->h,r,T->panel_bg);
+    {
+        UINT32 pbg = T->panel_bg;
+        if (sysconf_get_int("ui_glass",0)) {
+            UINT32 rr=(pbg>>16)&0xFF, gg=(pbg>>8)&0xFF, bb=pbg&0xFF;
+            pbg = RGB((int)((rr*2+245)/3),(int)((gg*2+250)/3),(int)((bb*2+255)/3));
+        }
+        gfx_fill_rounded_rect(p->x,p->y,p->w,p->h,r,pbg);
+        if (sysconf_get_int("ui_glass",0)) gfx_draw_rect(p->x+1,p->y+1,p->w-2,1,RGB(255,255,255));
+    }
     if (T->border_size <= 0)
         gfx_draw_rect(p->x,p->y,p->w,p->h,T->panel_bd);
      
@@ -768,12 +962,13 @@ static void draw_startmenu(void){
         int tx=p->x+pad+14+28+12;
         int ty=p->y+20+(START_HEAD_H-16)/2;
         {
-            char brand[32]; int bi = 0;
+            char brand[40]; int bi = 0;
             const char *bn = "StrangeOS"; while (*bn) brand[bi++] = *bn++;
-            if (sysconf_show_version()) { const char *vv = " 0.32"; while (*vv) brand[bi++] = *vv++; }
+            if (sysconf_show_version()) { brand[bi++]=' '; const char *vv = STRANGEOS_VERSION_STRING; while (*vv) brand[bi++] = *vv++; }
             brand[bi] = 0;
             gfx_draw_string_scaled(brand, tx, ty, 2, T->panel_text);
         }
+        gfx_draw_string(i18n_t("StrangeOS workspace","Рабочее пространство StrangeOS"), tx, ty+20, T->panel_text_dim);
     }
 
     Rect *s=&g_start_search;
@@ -783,18 +978,40 @@ static void draw_startmenu(void){
     icon_draw(ICON_SEARCH,s->x+16,s->y+s->h/2,14,T->panel_text,T->accent);
     text_c("Search for apps, settings, and documents", s->x+34, s->y+(s->h-8)/2, T->panel_text_dim);
     int head_y=p->y+20+START_HEAD_H+36+14;
-    text_c("Pinned", p->x+pad, head_y, T->panel_text);
+    text_c(i18n_t("Pinned apps","Закреплённые"), p->x+pad, head_y, T->panel_text);
 
     for(int i=0;i<START_APPS;i++){
         Rect *t=&g_start_tiles[i];
         UINT32 bg=(i==g_start_focus)?T->tile_focus:T->tile_bg;
         gfx_fill_rounded_rect(t->x,t->y,t->w,t->h,T->corner_radius,bg);
+        if(i==g_start_focus) gfx_draw_rect(t->x,t->y,t->w,t->h,T->accent);
         int ix=t->x+t->w/2, iy=t->y+t->w/2-6, isz=(t->w*3)/5;
         icon_draw(g_start_app_names[i].icon, ix, iy, isz, T->panel_text, T->accent);
-        int lw=gfx_string_width(g_start_app_names[i].name,1);
+        const char *nm = start_name_ru(i);
+        int lw=gfx_string_width(nm,1);
         int lx=t->x+(t->w-lw)/2;
         int ly=t->y+t->h-14;
-        gfx_draw_string(g_start_app_names[i].name, lx, ly, T->panel_text);
+        gfx_draw_string(nm, lx, ly, T->panel_text);
+    }
+
+    /* Recommended */
+    {
+        int ry = p->y + p->h - 210;
+        text_c(i18n_t("StrangeOffice","StrangeOffice"), p->x+pad, ry, T->panel_text);
+        const char *rec_name_en[] = {"Writer","Sheets","Mail","Settings"};
+        const char *rec_name_ru[] = {"Writer","Таблицы","Почта","Настройки"};
+        const char *rec_desc_en[] = {"Documents","Spreadsheets","Enterprise mail","System and personalization"};
+        const char *rec_desc_ru[] = {"Документы","Таблицы","Корп. почта","Система и персонализация"};
+        IconKind rec_icon[] = {ICON_DOC,ICON_DOC,ICON_CIRCLE,ICON_SETTINGS};
+        int ru = sysconf_lang_ru();
+        for(int i=0;i<4;i++){
+            int rx = p->x+pad + (i%2)*((p->w-2*pad)/2);
+            int ryy = ry + 18 + (i/2)*44;
+            gfx_fill_rounded_rect(rx, ryy, (p->w-2*pad)/2-10, 38, 8, T->tile_bg);
+            icon_draw(rec_icon[i], rx+18, ryy+19, 22, T->panel_text, T->accent);
+            gfx_draw_string(ru?rec_name_ru[i]:rec_name_en[i], rx+38, ryy+8, T->panel_text);
+            gfx_draw_string(ru?rec_desc_ru[i]:rec_desc_en[i], rx+38, ryy+22, T->panel_text_dim);
+        }
     }
     int by=p->y+p->h-56;
     {
@@ -817,6 +1034,7 @@ static void draw_startmenu(void){
 }
 
  
+
 static void compute_layout(void){
     int dw=96, dh=92, gap=12, dx=24, dy=20;
     g_items[F_DESK_THISPC] =(Rect){dx, dy,             dw, dh};
@@ -826,6 +1044,16 @@ static void compute_layout(void){
     g_items[F_DESK_EDITOR] =(Rect){dx, dy+4*(dh+gap),    dw, dh};
     g_items[F_DESK_MYSTI]  =(Rect){dx, dy+5*(dh+gap),    dw, dh};
     g_items[F_DESK_SETTINGS]=(Rect){dx, dy+6*(dh+gap),   dw, dh};
+    g_items[F_DESK_APPEMPIRE]=(Rect){dx, dy+7*(dh+gap),  dw, dh};
+    /* right side: StrangeOffice + Mail */
+    { int dx2 = gfx_width() - dw - 24;
+      g_items[F_DESK_WRITER]  =(Rect){dx2, dy,           dw, dh}; /* StrangeOffice */
+      g_items[F_DESK_MAIL]    =(Rect){dx2, dy+dh+gap,    dw, dh};
+      /* hide others offscreen */
+      g_items[F_DESK_SHEETS]  =(Rect){-200, -200, dw, dh};
+      g_items[F_DESK_SLIDES]  =(Rect){-200, -200, dw, dh};
+      g_items[F_DESK_CALENDAR]=(Rect){-200, -200, dw, dh};
+    }
     startmenu_layout();
 }
 
@@ -864,6 +1092,12 @@ static void launch_focused(void){
         case F_DESK_EDITOR:   name="Editor"; break;
         case F_DESK_MYSTI:    name="Mysti"; break;
         case F_DESK_SETTINGS: name="Settings"; break;
+        case F_DESK_APPEMPIRE:name="App Empire"; break;
+        case F_DESK_WRITER:   name="StrangeOffice"; break;
+        case F_DESK_SHEETS:   name="Sheets"; break;
+        case F_DESK_SLIDES:   name="Slides"; break;
+        case F_DESK_MAIL:     name="Mail"; break;
+        case F_DESK_CALENDAR: name="Calendar"; break;
         case F_TASK_START:    g_start_open=1; g_start_focus=0; return;
         case F_TASK_SEARCH:   g_start_open = 1; g_start_focus = 0; return;
         case F_TASK_SHELL:    name="StrangeShell"; break;
@@ -938,7 +1172,7 @@ static void handle_left_press(int mx,int my){
     }
 
     /* Desktop icons */
-    for (int i=F_DESK_THISPC;i<=F_DESK_SETTINGS;i++){
+    for (int i=F_DESK_THISPC;i<=F_DESK_CALENDAR;i++){
         if (point_in_rect(mx,my,&g_items[i])) {
              
             fbcon_dbg("desktop: icon ");
@@ -949,13 +1183,23 @@ static void handle_left_press(int mx,int my){
             g_focus=i; launch_focused(); redraw(); return;
         }
     }
+    /* .DSK shortcuts */
+    for(int i=0;i<g_dsk_n;i++){
+        int col=2 + i/6; int row=i%6;
+        Rect r = {24 + (96+28)*col, 20 + row*(92+12), 96, 92, -1};
+        if(point_in_rect(mx,my,&r)){
+            app_handoff_set(g_dsk[i].exec);
+            { const App *a=app_find("StrangeELF"); if(a) launch_app(a); }
+            redraw(); return;
+        }
+    }
 }
 
 static void handle_right_press(int mx,int my){
     menu_close_all();
     g_ctx_target_focus = -1;
 
-    for (int i=F_DESK_THISPC;i<=F_DESK_SETTINGS;i++){
+    for (int i=F_DESK_THISPC;i<=F_DESK_CALENDAR;i++){
         if (point_in_rect(mx,my,&g_items[i])) {
             g_ctx_target_focus = i;
             menu_open_root(icon_menu, 3, mx, my);
@@ -971,7 +1215,8 @@ static void handle_right_press(int mx,int my){
 static void focus_move(int dir){
     static const int order[] = {
         F_DESK_THISPC,F_DESK_RECYCLE,F_DESK_LAYERS,F_DESK_SHELL,F_DESK_EDITOR,
-        F_DESK_MYSTI,F_DESK_SETTINGS,
+        F_DESK_MYSTI,F_DESK_SETTINGS,F_DESK_APPEMPIRE,
+        F_DESK_WRITER,F_DESK_SHEETS,F_DESK_SLIDES,F_DESK_MAIL,F_DESK_CALENDAR,
         F_TASK_START,F_TASK_SEARCH,F_TASK_SHELL,F_TASK_SETTINGS
     };
     int n=sizeof(order)/sizeof(order[0]);

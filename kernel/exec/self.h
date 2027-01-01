@@ -86,4 +86,12 @@ void   self_frame_dump(UINT64 base);
  
 void self_gates_install(void);
 
+/* Windowed SELF host (StrangeELF) */
+int  self_win_launch(const char *path, int w, int h);
+void self_win_surface(UINT32 **pix, int *w, int *h);
+void self_win_key(EFI_INPUT_KEY k);
+void self_win_close(void);
+int  self_win_done(void);
+int  self_win_active(void);
+
 #endif

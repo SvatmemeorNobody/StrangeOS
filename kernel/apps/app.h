@@ -62,10 +62,13 @@ int  app_handoff_take(char *dst, int max);
 
 extern const App app_strangeshell;
 extern const App app_settings;
+extern const App app_updater;
 extern const App app_lemumgr;
 extern const App app_layermgr;
+extern const App app_appempire;
 extern const App app_editor;
 extern const App app_files;
 extern const App app_installer;
+extern const App app_selfwin;
 
 #endif

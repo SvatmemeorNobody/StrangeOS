@@ -1,6 +1,7 @@
  
 
 #include "mysti.h"
+#include "lib/i18n/i18n.h"
 #include "mysti_html.h"
 #include "mysti_js.h"
 #include "mysti_css.h"
@@ -607,6 +608,14 @@ static void mysti_js_log(void *user, const char *line) {
     fbcon_dbg("\n");
 }
 
+static int mysti_host_http_get(void *user, const char *url, char *out, int out_max, int *out_len){
+    (void)user;
+    if(!url||!out||out_max<=0) return -1;
+    if(out_len) *out_len=0;
+    if(url[0]=='h'&&url[1]=='t'&&url[2]=='t'&&url[3]=='p'&&url[4]=='s'&&url[5]==':') return https_get(url,out,out_max,out_len);
+    return http_get(url,out,out_max,out_len);
+}
+
 static const MystiJSHost g_mysti_host = {
     mysti_host_url,
     mysti_host_navigate,
@@ -619,6 +628,7 @@ static const MystiJSHost g_mysti_host = {
     mysti_storage_key,
     mysti_cookie_get,
     mysti_cookie_set,
+    mysti_host_http_get,
 };
 
  
@@ -1439,7 +1449,7 @@ static int mysti_load(MystiState *m, const char *path) {
 static const char MYSTI_JS_SHIM[] =
 "if(typeof window=='undefined')window=this;"
 "if(!window.console)window.console={log:function(){},warn:function(){},error:function(){},info:function(){}};"
-"if(!window.navigator)window.navigator={userAgent:'StrangeOS Mysti/1.0',language:'en-US'};"
+"if(!window.navigator)window.navigator={userAgent:'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',language:'en-US',platform:'Win32',vendor:'Google Inc.'};"
 "if(!window.matchMedia)window.matchMedia=function(){return {matches:false,addListener:function(){},removeListener:function(){}};};"
 "if(!window.requestAnimationFrame)window.requestAnimationFrame=function(cb){return 0;};"
 "if(!document.querySelectorAll)document.querySelectorAll=function(){return [];};"
@@ -1804,6 +1814,10 @@ static void mysti_fetch_thread(void *arg) {
     if (cap == 0) cap = 256 * 1024;
     int rc = -1;
     int len = 0;
+    /* view-source: prefix support */
+    if (g_mysti_fetch_url[0]=='v'&&g_mysti_fetch_url[1]=='i'&&g_mysti_fetch_url[2]=='e'&&g_mysti_fetch_url[3]=='w'&&g_mysti_fetch_url[4]=='-'&&g_mysti_fetch_url[5]=='s'&&g_mysti_fetch_url[6]=='o'&&g_mysti_fetch_url[7]=='u'&&g_mysti_fetch_url[8]=='r'&&g_mysti_fetch_url[9]=='c'&&g_mysti_fetch_url[10]=='e'&&g_mysti_fetch_url[11]==':') {
+        int i=0; const char *r=g_mysti_fetch_url+12; while(*r && i<MYSTI_URL_MAX-1) g_mysti_fetch_url[i++]=*r++; g_mysti_fetch_url[i]=0;
+    }
     for (int attempt = 0; attempt < 2; attempt++) {
         buf = (char *)kzalloc(cap);
         if (!buf) { rc = -99; len = 0; break; }
@@ -3022,7 +3036,7 @@ static void mysti_chrome(MystiState *m, int cx, int cy, int cw, int ch) {
                             (sf > sa) ? RGB(255,255,255) : fg);
         } else if (m->loading) {
              
-            gfx_draw_string("Loading...", tx2, uy + uh / 2 - 4, accent);
+            gfx_draw_string(i18n_t("Loading...","Загрузка..."), tx2, uy + uh / 2 - 4, accent);
         } else {
             int n = 0;
             while (u[n] && n < room) n++;
@@ -3187,14 +3201,14 @@ static int mysti_side_rows(MystiState *m, MystSideRow *r, int max) {
     int n = 0, y = 8;
 
     n = srow(r, n, max, 0, MKEY_NONE, "Appearance", y, 26); y += 26;
-    n = srow(r, n, max, 1, MKEY_THEME, "Theme", y, 44);
-    sopt(r, n - 1, 3, "Win 11", "Ubuntu", "Dark", m->cfg_theme); y += 44;
+    n = srow(r, n, max, 1, MKEY_THEME, i18n_t("Theme","Тема"), y, 44);
+    sopt(r, n - 1, 3, "Win 11", "Ubuntu", i18n_t("Dark","Тёмная"), m->cfg_theme); y += 44;
 
     n = srow(r, n, max, 0, MKEY_NONE, "Startup", y, 26); y += 26;
     n = srow(r, n, max, 1, MKEY_HOME, "On start, open", y, 44);
     sopt(r, n - 1, 2, "New tab", "Welcome", 0, m->cfg_home); y += 44;
 
-    n = srow(r, n, max, 0, MKEY_NONE, "Search", y, 26); y += 26;
+    n = srow(r, n, max, 0, MKEY_NONE, i18n_t("Search","Поиск"), y, 26); y += 26;
     n = srow(r, n, max, 1, MKEY_SEARCH, "Search engine", y, 44);
     sopt(r, n - 1, 3, "Google", "DuckDuckGo", "Bing", m->cfg_search); y += 44;
 
@@ -3202,7 +3216,7 @@ static int mysti_side_rows(MystiState *m, MystSideRow *r, int max) {
     n = srow(r, n, max, 2, MKEY_DEVTOOLS, "Devtools open on load", y, 32);
     if (n > 0) r[n - 1].sel = m->cfg_devtools; y += 32;
 
-    n = srow(r, n, max, 0, MKEY_NONE, "About", y, 26); y += 26;
+    n = srow(r, n, max, 0, MKEY_NONE, i18n_t("About","О системе"), y, 26); y += 26;
     n = srow(r, n, max, 3, MKEY_NONE, NET_UA, y, 22); y += 22;
     return n;
 }
@@ -3224,7 +3238,7 @@ static void mysti_side_draw(MystiState *m, int cx, int cy, int cw, int ch) {
     gfx_fill_rect(x, cy, w, ch, ui_shade(T->panel_bg, 8));
     gfx_fill_rect(x, cy, 1, ch, T->panel_bd);
     gfx_fill_rect(x + 1, cy + 34, w - 1, 1, T->panel_bd);
-    gfx_draw_string("Settings", x + 16, cy + 12, T->panel_text);
+    gfx_draw_string(i18n_t("Settings","Настройки"), x + 16, cy + 12, T->panel_text);
     ic_close(x + w - 18, cy + 17, 10, T->panel_text_dim);
     m->r_side[0]   = (Rect){x - cx, 0, w, 34, -1};   /* the header bar */
     m->r_side_x    = (Rect){x - cx + w - 26, 6, 24, 22, -1};
@@ -5139,7 +5153,7 @@ static void mysti_open(Window *w) {
     m->dev = m->cfg_devtools;
     g_console_n = 0;
     mysti_console(m, "Mysti devtools ready - F12 toggles, right-click for Inspect");
-    mysti_console(m, "UA: Chrome/120 (HTTP + navigator.userAgent)");
+    mysti_console(m, "UA: Chrome/131 (HTTP + navigator.userAgent)");
 
      
     if (g_pending[0]) {

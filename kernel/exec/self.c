@@ -32,6 +32,40 @@ extern Fat32 *g_root_fs;
  
 extern void isr_dispatch(CpuRegs *r);
 
+/* ==============================================================
+ * Windowed SELF host ("StrangeELF").
+ *
+ * A windowed program renders into a private offscreen surface and gets
+ * its input from a queue filled by the host window.  It runs on its own
+ * cooperative thread; s_delay()/s_present() yield so the desktop keeps
+ * alive.  This is the safe mode: the program never touches the real
+ * framebuffer or the global keyboard ring.
+ * ============================================================== */
+#define SELF_WIN_Q 64
+typedef struct {
+    int     active;          /* a windowed program is running */
+    int     w, h;
+    UINT32 *pix;             /* w*h packed */
+    EFI_INPUT_KEY q[SELF_WIN_Q];
+    int      qh, qt;
+    int      close_req;      /* host asked the program to stop */
+    int      done;           /* program returned/exited */
+} SelfWindowHost;
+static SelfWindowHost g_win;
+
+void self_win_surface(UINT32 **pix, int *w, int *h) {
+    *pix = g_win.pix; *w = g_win.w; *h = g_win.h;
+}
+int  self_win_done(void) { return g_win.done; }
+int  self_win_active(void) { return g_win.active; }
+void self_win_key(EFI_INPUT_KEY k) {
+    if (!g_win.active) return;
+    int next = (g_win.qt + 1) % SELF_WIN_Q;
+    if (next == g_win.qh) return; /* full */
+    g_win.q[g_win.qt] = k; g_win.qt = next;
+}
+void self_win_close(void) { g_win.close_req = 1; }
+
 typedef struct {
     UINT32 version;
     void   (*puts)(const char *s);
@@ -901,6 +935,7 @@ void self_exc_dispatch(void *frame, UINT16 cs) {
 static UINT64 g_img_base = 0, g_img_limit = 0;
 static UINT64 g_stk_base = 0, g_stk_limit = 0;
 static char   g_lemu_exe_path[128];
+static char   g_lemu_cwd[128] = "/";
 void self_lemu_set_exe(const char *p){ int i=0; if(!p)p=""; while(p[i]&&i<127){g_lemu_exe_path[i]=p[i];i++;} g_lemu_exe_path[i]=0; }
 
  
@@ -1008,6 +1043,7 @@ static int copy_user_str(char *dst, int max, const char *src) {
 #define SFK_DEVURND 3
 #define SFK_PROC    4
 #define SFK_DIR     5
+#define SFK_PIPE    6
 
 typedef struct {
     int      used;
@@ -1022,6 +1058,12 @@ typedef struct {
     int      dirty;
     const char *vdata;
     UINT32   vlen;
+    /* pipe */
+    UINT8   *pbuf;
+    UINT32   phead;
+    UINT32   ptail;
+    UINT32   pcap;
+    int      pwrite_end;
 } SelfFile;
 
 static SelfFile g_file[SELF_MAX_HANDLES];
@@ -1322,6 +1364,14 @@ static int s_read(int h, void *buf, UINT32 len) {
         f->pos += len;
         return (int)len;
     }
+    if (f->kind == SFK_PIPE) {
+        UINT32 n = 0;
+        while (n < len && f->phead != f->ptail) {
+            ((UINT8*)buf)[n++] = f->pbuf[f->phead % f->pcap];
+            f->phead++;
+        }
+        return (int)n;
+    }
 
     UINT32 avail = f->size - f->pos;
     if (len > avail) len = avail;
@@ -1352,6 +1402,10 @@ static int s_write(int h, const void *buf, UINT32 len) {
     if (len == 0) return 0;
     if (f->kind == SFK_DEVNULL || f->kind == SFK_DEVZERO || f->kind == SFK_DEVURND) return (int)len;
     if (f->kind == SFK_PROC) return ST_EACCES;
+    if (f->kind == SFK_PIPE) {
+        UINT32 n=0; while(n < len){ UINT32 next = f->ptail + 1; if ((next - f->phead) > f->pcap) break; f->pbuf[f->ptail % f->pcap] = ((const UINT8*)buf)[n++]; f->ptail = next; }
+        return (int)n;
+    }
 
     UINT32 pos = (f->flags & ST_APPEND) ? f->size : f->pos;
     if (len > (UINT32)SELF_FS_SLOT - pos) return ST_ENOSPC;
@@ -1366,8 +1420,34 @@ static int s_close(int h) {
     SelfFile *f = handle(h);
     if (!f) return ST_EBADF;
     int rc = (f->kind == SFK_FILE) ? file_flush(f) : ST_OK;
-    f->used = 0; f->kind = SFK_FILE; f->buf = 0; f->vdata = 0; f->vlen = 0;
+    if (f->kind == SFK_PIPE && f->pbuf) { /* leak-safe simple: only free if this is the sole owner marker */ /* keep simple for now */ }
+    f->used = 0; f->kind = SFK_FILE; f->buf = 0; f->vdata = 0; f->vlen = 0; f->pbuf=0; f->phead=f->ptail=f->pcap=0;
     return rc;
+}
+
+static int s_dup(int oldfd, int newfd_req){
+    if(oldfd < 0 || oldfd >= SELF_MAX_HANDLES) return -1;
+    SelfFile *src = &g_file[oldfd]; if(!src->used) return -1;
+    int n = newfd_req;
+    if(n < 0){
+        for(n=0;n<SELF_MAX_HANDLES;n++) if(!g_file[n].used) break;
+        if(n>=SELF_MAX_HANDLES) return -1;
+    } else {
+        if(n>=SELF_MAX_HANDLES) return -1;
+        if(g_file[n].used && n!=oldfd) s_close(n);
+    }
+    g_file[n] = *src; g_file[n].used=1; return n;
+}
+
+static int s_pipe(int fds[2]){
+    int a=-1,b=-1;
+    for(int i=3;i<SELF_MAX_HANDLES;i++) if(!g_file[i].used){ if(a<0) a=i; else { b=i; break; } }
+    if(a<0||b<0) return -1;
+    UINT8 *buf = (UINT8*)kmalloc(4096); if(!buf) return -1;
+    { UINT8 *pa=(UINT8*)&g_file[a], *pb=(UINT8*)&g_file[b]; for(UINT32 i=0;i<sizeof(g_file[a]);i++) pa[i]=0; for(UINT32 i=0;i<sizeof(g_file[b]);i++) pb[i]=0; }
+    g_file[a].used=1; g_file[a].kind=SFK_PIPE; g_file[a].flags=ST_READ; g_file[a].pbuf=buf; g_file[a].pcap=4096; g_file[a].phead=0; g_file[a].ptail=0; g_file[a].pwrite_end=0;
+    g_file[b].used=1; g_file[b].kind=SFK_PIPE; g_file[b].flags=ST_WRITE; g_file[b].pbuf=buf; g_file[b].pcap=4096; g_file[b].phead=0; g_file[b].ptail=0; g_file[b].pwrite_end=1;
+    fds[0]=a; fds[1]=b; return 0;
 }
 
 static INT64 s_seek(int h, INT64 off) {
@@ -1415,15 +1495,28 @@ static int linux_vopen(const char *path) {
     static const char proc_version[] = "Linux version 5.15.0-strangeos (strangeos) #1 SMP StrangeOS LEmu x86_64\n";
     static const char proc_cpuinfo[] = "processor\t: 0\nvendor_id\t: StrangeOS\nmodel name\t: LEmu Virtual CPU\nflags\t\t: fpu sse sse2 syscall nx\n\n";
     static const char proc_meminfo[] = "MemTotal:        4194304 kB\nMemFree:         2097152 kB\nMemAvailable:    2097152 kB\n";
-    static const char proc_osrel[] = "NAME=StrangeOS\nID=strangeos\nPRETTY_NAME=\"StrangeOS 0.4 LEmu (TLwSE)\"\n";
+    static const char proc_osrel[] = "NAME=StrangeOS\nID=strangeos\nPRETTY_NAME=\"StrangeOS 0.5 LEmu (TLwSE)\"\n";
     static const char proc_maps[] = "00400000-00410000 r-xp 00000000 00:00 0 /LAYERS/LEMU/app\n45000000-46000000 rw-p 00000000 00:00 0 [heap]\n46000000-4f000000 rw-p 00000000 00:00 0 [mmap]\n7ffffff00000-800000000000 rw-p 00000000 00:00 0 [stack]\n";
     static const char proc_mounts[] = "rootfs / rootfs rw 0 0\nfat /LAYERS/LEMU vfat rw 0 0\nproc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n";
+    static const char proc_stat[] = "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 0\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n";
+    static const char proc_uptime[] = "1.00 0.00\n";
+    static const char proc_self_status[] = "Name:\tlemu\nUmask:\t0022\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n";
+    static const char proc_self_stat[] = "1 (lemu) R 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
     static const char etc_passwd[] = "root:x:0:0:root:/root:/bin/sh\n";
     static const char etc_group[] = "root:x:0:\n";
+    static const char etc_hosts[] = "127.0.0.1 localhost\n::1 localhost\n";
+    static const char etc_resolv[] = "nameserver 8.8.8.8\n";
 
     if (lemu_starts_ci(path, "/dev/null")) { kind = SFK_DEVNULL; }
     else if (lemu_starts_ci(path, "/dev/zero")) { kind = SFK_DEVZERO; }
     else if (lemu_starts_ci(path, "/dev/urandom") || lemu_starts_ci(path, "/dev/random")) { kind = SFK_DEVURND; }
+    else if (lemu_starts_ci(path, "/dev/tty")) { kind = SFK_DEVNULL; }
+    else if (lemu_starts_ci(path, "/proc/self/status") || lemu_starts_ci(path, "/proc/1/status")) { kind = SFK_PROC; vdata = proc_self_status; vlen = (UINT32)sizeof(proc_self_status)-1; }
+    else if (lemu_starts_ci(path, "/proc/self/stat") || lemu_starts_ci(path, "/proc/1/stat")) { kind = SFK_PROC; vdata = proc_self_stat; vlen = (UINT32)sizeof(proc_self_stat)-1; }
+    else if (lemu_starts_ci(path, "/proc/stat")) { kind = SFK_PROC; vdata = proc_stat; vlen = (UINT32)sizeof(proc_stat)-1; }
+    else if (lemu_starts_ci(path, "/proc/uptime")) { kind = SFK_PROC; vdata = proc_uptime; vlen = (UINT32)sizeof(proc_uptime)-1; }
+    else if (lemu_starts_ci(path, "/etc/hosts")) { kind = SFK_PROC; vdata = etc_hosts; vlen = (UINT32)sizeof(etc_hosts)-1; }
+    else if (lemu_starts_ci(path, "/etc/resolv.conf")) { kind = SFK_PROC; vdata = etc_resolv; vlen = (UINT32)sizeof(etc_resolv)-1; }
     else if (lemu_starts_ci(path, "/proc/version")) { kind = SFK_PROC; vdata = proc_version; vlen = (UINT32)sizeof(proc_version)-1; }
     else if (lemu_starts_ci(path, "/proc/cpuinfo")) { kind = SFK_PROC; vdata = proc_cpuinfo; vlen = (UINT32)sizeof(proc_cpuinfo)-1; }
     else if (lemu_starts_ci(path, "/proc/meminfo")) { kind = SFK_PROC; vdata = proc_meminfo; vlen = (UINT32)sizeof(proc_meminfo)-1; }
@@ -1484,7 +1577,12 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     switch (n) {
     case 0: { /* read */
         int fd = (int)a->rdi; void *buf = (void *)(UINTN)a->rsi; UINT64 len = a->rdx;
-        if (fd >= 128 && fd < 136) { x11_pump(); int rc=x11_client_poll(fd-128, buf, (int)(len>0x7fffffff?0x7fffffff:len)); if(rc<0) return (UINT64)-(INT64)11; return (UINT64)rc; }
+        if (fd >= 128 && fd < 136) {
+            x11_pump(); int rc=x11_client_poll(fd-128, buf, (int)(len>0x7fffffff?0x7fffffff:len));
+            if(rc<=0){ for(int w=0; w<200 && rc<=0; w++){ extern void thread_yield(void); thread_yield(); x11_pump(); rc=x11_client_poll(fd-128, buf, (int)(len>0x7fffffff?0x7fffffff:len)); } }
+            if(rc<=0) return (UINT64)-(INT64)11;
+            return (UINT64)rc;
+        }
         if (fd == 0) return 0; /* EOF */
         if (fd == 1 || fd == 2) return (UINT64)-(INT64)9;
         int rc = s_read(fd, buf, (UINT32)(len > 0x7fffffff ? 0x7fffffff : len));
@@ -1545,10 +1643,16 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         if (req == 0x5413) { /* TIOCGWINSZ */
             UINT16 *ws = (UINT16*)(UINTN)a->rdx; if (ws){ ws[0]=25; ws[1]=80; ws[2]=0; ws[3]=0; } return 0;
         }
+        if (req == 0x5411) return 0; /* TIOCGPGRP stub */
+        if (req == 0x5410) return 0; /* TIOCSPGRP stub */
+        if (req == 0x5401) return 0; /* TCGETS stub */
+        if (req == 0x5402 || req == 0x5403 || req == 0x5404) return 0; /* TCSETS* stub */
+        if (req == 0x5421) return 0; /* FIONBIO */
+        if (req == 0x541B) return 0; /* FIONREAD stub */
         return (UINT64)-(INT64)25; /* ENOTTY */
     }
     case 79: { /* getcwd */
-        char *buf=(char*)(UINTN)a->rdi; UINT64 len=a->rsi; const char *cwd="/";
+        char *buf=(char*)(UINTN)a->rdi; UINT64 len=a->rsi; const char *cwd = g_lemu_cwd[0]?g_lemu_cwd:"/";
         if (!buf||len<2) return (UINT64)-(INT64)34;
         int i=0; while(cwd[i] && (UINT64)i+1<len){buf[i]=cwd[i];i++;} buf[i]=0; return (UINT64)(UINTN)buf;
     }
@@ -1592,15 +1696,29 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         UINT64 bufsz = (UINT64)((n==89)?a->rdx:a->r10);
         const char *val = 0;
         if (lemu_starts_ci(tmp, "/proc/self/exe")) val = g_lemu_exe_path[0]?g_lemu_exe_path:"/LAYERS/LEMU/ELF";
-        if (!val) return (UINT64)-(INT64)22; /* EINVAL */
+        else if (lemu_starts_ci(tmp, "/proc/self/cwd")) val = g_lemu_cwd[0]?g_lemu_cwd:"/";
+        else if (lemu_starts_ci(tmp, "/proc/self/root")) val = "/";
+        else if (lemu_starts_ci(tmp, "/proc/self/fd/0") || lemu_starts_ci(tmp, "/proc/self/fd/1") || lemu_starts_ci(tmp, "/proc/self/fd/2")) val = "/dev/tty";
+        else if (lemu_starts_ci(tmp, "/proc/")) return (UINT64)-(INT64)22;
+        if (!val) return (UINT64)-(INT64)22; /* EINVAL (not a symlink) */
         UINT64 ncpy = 0; while(val[ncpy] && ncpy < bufsz) { out[ncpy]=val[ncpy]; ncpy++; }
         return ncpy;
     }
     case 262: { /* newfstatat */
         const char *path = (const char *)(UINTN)a->rsi; UINT8 *st = (UINT8 *)(UINTN)a->rdx;
+        int flags = (int)a->r10;
         if (!st) return (UINT64)-(INT64)14;
         for (int i=0;i<144;i++) st[i]=0;
-        char tmp[SELF_PATH_MAX]; if (copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
+        char tmp[SELF_PATH_MAX]; tmp[0]=0; if (path && copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
+        /* AT_EMPTY_PATH */
+        if ((flags & 0x1000) && (!tmp[0] || (tmp[0]=='.' && tmp[1]==0))) {
+            int fd = (int)a->rdi;
+            UINT32 mode = 0100644; UINT64 size = 0; UINT64 ino = 0;
+            if (fd==0||fd==1||fd==2) { mode = 0020660; ino = (UINT64)(fd + 3); }
+            else { SelfFile *f = handle(fd); if (!f) return (UINT64)-(INT64)9; size = f->size; if (f->kind!=SFK_FILE) mode=0020666; ino = f->clus ? (UINT64)f->clus : ((UINT64)fd + 0x100); }
+            *(UINT64*)(st+0)=1; *(UINT64*)(st+8)=ino; *(UINT32*)(st+24)=mode; *(UINT64*)(st+16)=1; *(UINT64*)(st+48)=size; *(UINT64*)(st+56)=512; *(UINT64*)(st+64)=(size+511)/512;
+            return 0;
+        }
         int v = linux_vopen(tmp);
         if (v >= 0) { SelfFile *f=handle(v); UINT64 sz=f?f->vlen:0; *(UINT64*)(st+0)=1; *(UINT64*)(st+8)=0x7000+(UINT64)v; *(UINT32*)(st+24)=0020666; *(UINT64*)(st+16)=1; *(UINT64*)(st+48)=sz; *(UINT64*)(st+56)=512; *(UINT64*)(st+64)=(sz+511)/512; s_close(v); return 0; }
         char raw[SELF_PATH_MAX]; int i=0; while(tmp[i]&&i<SELF_PATH_MAX-1){raw[i]=tmp[i];i++;} raw[i]=0;
@@ -1650,7 +1768,7 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         char (*u)[65] = (char (*)[65])(UINTN)a->rdi;
         if (!u) return (UINT64)-(INT64)14;
         for (int f = 0; f < 6; f++) for (int i = 0; i < 65; i++) u[f][i] = 0;
-        const char *vals[6] = {"StrangeOS","strangeos","0.4","StrangeOS 0.4 TLwSE","x86_64",""};
+        const char *vals[6] = {"StrangeOS","strangeos","0.5","StrangeOS 0.5 TLwSE","x86_64",""};
         for (int f = 0; f < 6; f++) {
             int i = 0; while (vals[f][i] && i < 64) { u[f][i] = vals[f][i]; i++; }
         }
@@ -1663,9 +1781,17 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     case 107: /* geteuid */
     case 108: /* getegid */
         return 0;
-    case 13: /* rt_sigaction */ return 0;
-    case 14: /* rt_sigprocmask */ return 0;
-    case 131: /* sigaltstack */ return 0;
+    case 13: { /* rt_sigaction */
+        void *oldact=(void*)(UINTN)a->rdx; UINT64 actsz=a->r10;
+        if(oldact && actsz>=8){ UINT8 *p=(UINT8*)oldact; for(UINT64 i=0;i<actsz && i<32;i++) p[i]=0; }
+        return 0;
+    }
+    case 14: { /* rt_sigprocmask */
+        void *oldset=(void*)(UINTN)a->rdx; UINT64 sigsetsize=a->r10;
+        if(oldset && sigsetsize>0){ UINT8 *p=(UINT8*)oldset; for(UINT64 i=0;i<sigsetsize && i<16;i++) p[i]=0; }
+        return 0;
+    }
+    case 131: { /* sigaltstack */ void *old=(void*)(UINTN)a->rsi; if(old){ UINT8 *p=(UINT8*)old; for(int i=0;i<24;i++) p[i]=0; } return 0; }
     case 200: /* tkill */ return 0;
     case 228: /* clock_gettime */ {
         /* struct timespec { long tv_sec; long tv_nsec; } */
@@ -1678,7 +1804,11 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         if(tv){ UINT64 ms=pit_uptime_ms(); tv[0]=ms/1000ULL; tv[1]=(ms%1000ULL)*1000ULL; }
         return 0;
     }
-    case 230: /* clock_nanosleep */ return 0;
+    case 230: { /* clock_nanosleep */
+        UINT64 *ts=(UINT64*)(UINTN)a->rdx;
+        if(ts){ extern void kernel_stall(UINT64 us); UINT64 ns=ts[0]*1000000000ULL+ts[1]; UINT64 us=ns/1000ULL; if(us>1000000ULL) us=1000000ULL; kernel_stall(us); }
+        return 0;
+    }
     case 35: /* nanosleep */ {
         extern void kernel_stall(UINT64 us);
         UINT64 *ts = (UINT64 *)(UINTN)a->rdi;
@@ -1760,11 +1890,23 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     case 10: /* mprotect */ return 0;
     case 11: /* munmap */ return 0;
     case 28: /* madvise */ return 0;
-    case 20: /* writev */ {
-        /* iovec { base, len } */
+    case 20: { /* writev */
         int fd = (int)a->rdi;
         const void *iov = (const void *)(UINTN)a->rsi;
         int cnt = (int)a->rdx;
+        if (fd >= 128 && fd < 136) {
+            x11_pump(); long total = 0;
+            for (int i = 0; i < cnt && i < 16; i++) {
+                const UINT64 *v = (const UINT64 *)((const char *)iov + i * 16);
+                const char *buf = (const char *)(UINTN)v[0];
+                UINT64 len = v[1];
+                if (!buf || !len) continue;
+                int rc = x11_client_feed(fd-128, buf, (int)len);
+                if (rc < 0) return (UINT64)-(INT64)5;
+                total += rc;
+            }
+            return (UINT64)total;
+        }
         if (fd != 1 && fd != 2) return (UINT64)-(INT64)9;
         UINT64 total = 0;
         for (int i = 0; i < cnt && i < 16; i++) {
@@ -1777,15 +1919,27 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         fbcon_flush();
         return total;
     }
-    case 32: /* dup */ return (UINT64)-(INT64)38;
-    case 33: /* dup2 */ { int oldfd=(int)a->rdi; int newfd=(int)a->rsi; if(newfd==oldfd) return (UINT64)newfd; if(newfd>=0&&newfd<=2) return (UINT64)newfd; return (UINT64)-(INT64)38; }
-    case 72: /* fcntl */ return 0;
-    case 157: /* prctl */ return 0;
-    case 302: /* prlimit64 */ return 0;
+    /* case 72 fcntl handled above */
+    case 157: { /* prctl minimal */
+        int op=(int)a->rdi;
+        if(op==15){ /* PR_SET_NAME */ return 0; }
+        if(op==16){ /* PR_GET_NAME */ char *n=(char*)(UINTN)a->rsi; if(n){ const char *sname="lemu"; int i=0; while(sname[i]&&i<15){n[i]=sname[i];i++;} n[i]=0; } return 0; }
+        if(op==28) return 0; /* PR_CAPSET_READ (pretend) */
+        if(op==25) return (UINT64)-(INT64)22; /* PR_CAPBSET_DROP */
+        return 0;
+    }
+    case 302: { /* prlimit64 */
+        UINT64 *rl = (UINT64*)(UINTN)a->rsi; /* old_limit */
+        UINT64 *rl2 = (UINT64*)(UINTN)a->rdx; /* new_limit ignored */
+        (void)rl2;
+        if (rl) { rl[0] = 1024*1024; rl[1] = 1024*1024; }
+        return 0;
+    }
     case 318: /* getrandom */ {
         UINT8 *buf = (UINT8 *)(UINTN)a->rdi; UINT64 len = a->rsi;
-        for (UINT64 i = 0; i < len; i++) buf[i] = (UINT8)(i * 131 + 7);
-        return len;
+        UINT64 x = g_sys.tsc ? g_sys.tsc() : 88172645463393265ULL;
+        for (UINT64 i = 0; i < len; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; buf[i] = (UINT8)x; x += i*131 + 7; }
+        return (UINT64)len;
     }
     case 217: { /* getdents64 */
         int fd = (int)a->rdi; UINT8 *dirp = (UINT8 *)(UINTN)a->rsi; UINT64 count = a->rdx;
@@ -1796,9 +1950,13 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
         int n = fat32_list(g_root_fs, f->clus, ents, 64);
         if (n < 0) return (UINT64)-(INT64)5;
         UINT64 off = 0;
-        int idx = (int)f->pos;
-        while (idx < n) {
-            const char *name = ents[idx].name;
+        int idx = (int)f->pos; /* 0=. 1=.. 2+=entries */
+        while (idx < n + 2) {
+            const char *name;
+            UINT8 dtype = 8;
+            if (idx == 0) { name = "."; dtype = 4; }
+            else if (idx == 1) { name = ".."; dtype = 4; }
+            else { name = ents[idx-2].name; dtype = (ents[idx-2].attr & 0x10) ? 4 : 8; }
             int namelen = 0; while (name[namelen]) namelen++;
             int reclen = 19 + namelen + 1;
             reclen = (reclen + 7) & ~7;
@@ -1808,7 +1966,7 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
             *(UINT64*)(rec+0) = (UINT64)(idx+1);
             *(UINT64*)(rec+8) = (UINT64)(idx+1);
             *(UINT16*)(rec+16) = (UINT16)reclen;
-            rec[18] = (ents[idx].attr & 0x10) ? 4 : 8; /* DT_DIR/DT_REG */
+            rec[18] = dtype;
             for (int z=0; z<=namelen; z++) rec[19+z] = (UINT8)name[z];
             off += (UINT64)reclen;
             idx++;
@@ -1830,38 +1988,138 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     }
     case 19: { /* readv */
         int fd=(int)a->rdi; const void *iov=(const void*)(UINTN)a->rsi; int cnt=(int)a->rdx;
+        if(fd>=128&&fd<136){
+            x11_pump(); long total=0;
+            for(int i=0;i<cnt && i<16;i++){ const UINT64 *v=(const UINT64*)((const char*)iov+i*16);
+                int rc=x11_client_poll(fd-128,(void*)(UINTN)v[0],(int)v[1]); if(rc>0){ total+=rc; break; } }
+            if(total<=0){ for(int w=0; w<200 && total<=0; w++){ extern void thread_yield(void); thread_yield(); x11_pump(); for(int i=0;i<cnt&&i<16;i++){ const UINT64 *v=(const UINT64*)((const char*)iov+i*16); int rc=x11_client_poll(fd-128,(void*)(UINTN)v[0],(int)v[1]); if(rc>0){ total+=rc; break; } } } }
+            if(total<=0) return (UINT64)-(INT64)11;
+            return (UINT64)total;
+        }
         UINT64 total=0; for(int i=0;i<cnt && i<16;i++){ const UINT64 *v=(const UINT64*)((const char*)iov+i*16);
             int rc=s_read(fd,(void*)(UINTN)v[0],(UINT32)v[1]); if(rc<0) return total?total:(UINT64)-(INT64)5; total+= (UINT64)rc; if((UINT64)rc < v[1]) break; }
         return total;
     }
     case 24: /* sched_yield */ { extern void thread_yield(void); thread_yield(); return 0; }
-    case 80: { /* chdir */ return 0; }
-    case 82: /* rename */ return (UINT64)-(INT64)38;
+    case 80: { /* chdir */
+        const char *path=(const char*)(UINTN)a->rdi; char tmp[SELF_PATH_MAX]; if(copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
+        int i=0; while(tmp[i] && i<127){ g_lemu_cwd[i]=tmp[i]; i++; } g_lemu_cwd[i]=0; return 0; }
+    case 82: { /* rename (minimal copy+delete, same fs) */
+        const char *oldp=(const char*)(UINTN)a->rdi; const char *newp=(const char*)(UINTN)a->rsi;
+        char ot[SELF_PATH_MAX], nt[SELF_PATH_MAX]; if(copy_user_str(ot,sizeof(ot),oldp)<0||copy_user_str(nt,sizeof(nt),newp)<0) return (UINT64)-(INT64)14;
+        char oraw[SELF_PATH_MAX], nraw[SELF_PATH_MAX]; int i=0; while(ot[i]&&i<SELF_PATH_MAX-1){oraw[i]=ot[i];i++;} oraw[i]=0; i=0; while(nt[i]&&i<SELF_PATH_MAX-1){nraw[i]=nt[i];i++;} nraw[i]=0;
+        if(!lemu_map_path(oraw,sizeof(oraw))) return (UINT64)-(INT64)13;
+        if(!lemu_map_path(nraw,sizeof(nraw))) return (UINT64)-(INT64)13;
+        /* try simple case: open/read/write/delete */
+        int in=s_open(oraw, 0); if(in<0) return (UINT64)-(INT64)2;
+        /* get size by seeking */
+        INT64 sz = s_seek(in, 0); /* returns 0? */
+        /* seek not giving size; read in chunks */
+        extern void *kmalloc(UINTN size); extern void kfree(void *p);
+        UINT32 cap = 64*1024; UINT8 *buf=(UINT8*)kmalloc(cap); if(!buf){ s_close(in); return (UINT64)-(INT64)12; }
+        UINT32 total=0;
+        for(;;){
+            if(total==cap){ UINT32 ncap=cap*2; UINT8 *nb=(UINT8*)kmalloc(ncap); if(!nb){ kfree(buf); s_close(in); return (UINT64)-(INT64)12; }
+                for(UINT32 k=0;k<total;k++) nb[k]=buf[k]; kfree(buf); buf=nb; cap=ncap; }
+            int r=s_read(in, buf+total, cap-total); if(r<=0) break; total += (UINT32)r; if((UINT32)r < cap-total) break; if(total>=8*1024*1024) break;
+        }
+        s_close(in);
+        /* delete dest if exists then write */
+        s_unlink(nraw);
+        int out=s_open(nraw, 1|2); /* CREATE|WRITE */
+        if(out<0){ kfree(buf); return (UINT64)-(INT64)2; }
+        UINT32 off=0; while(off<total){ int w=s_write(out, buf+off, total-off); if(w<=0){ s_close(out); kfree(buf); return (UINT64)-(INT64)5; } off+=(UINT32)w; }
+        s_close(out); kfree(buf);
+        s_unlink(oraw);
+        return 0;
+    }
     case 83: { /* mkdir */
         const char *path=(const char*)(UINTN)a->rdi; char tmp[SELF_PATH_MAX]; if(copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
-        int rc=s_mkdir(tmp); return rc<0?(UINT64)-(INT64)5:0;
+        char raw[SELF_PATH_MAX]; int i=0; while(tmp[i]&&i<SELF_PATH_MAX-1){raw[i]=tmp[i];i++;} raw[i]=0;
+        if (!lemu_map_path(raw,sizeof(raw))) return (UINT64)-(INT64)13;
+        int rc=s_mkdir(raw); return rc<0?(UINT64)-(INT64)5:0;
     }
     case 84: /* rmdir */ case 87: { /* unlink/rmdir */
         const char *path=(const char*)(UINTN)a->rdi; char tmp[SELF_PATH_MAX]; if(copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
-        int rc=s_unlink(tmp); return rc<0?(UINT64)-(INT64)2:0;
+        char raw[SELF_PATH_MAX]; int i=0; while(tmp[i]&&i<SELF_PATH_MAX-1){raw[i]=tmp[i];i++;} raw[i]=0;
+        if (!lemu_map_path(raw,sizeof(raw))) return (UINT64)-(INT64)13;
+        int rc=s_unlink(raw); return rc<0?(UINT64)-(INT64)2:0;
     }
 
-    case 99: { /* sysinfo */ UINT8 *p=(UINT8*)(UINTN)a->rdi; if(p) for(int i=0;i<112;i++) p[i]=0; return 0; }
+    case 99: { /* sysinfo */
+        UINT8 *p=(UINT8*)(UINTN)a->rdi; if(p){ for(int i=0;i<112;i++) p[i]=0;
+          *(UINT64*)(p+0)= (g_sys.uptime_ms?g_sys.uptime_ms():0)/1000; /* uptime */
+          *(UINT64*)(p+32)=256ULL*1024*1024; /* totalram */
+          *(UINT64*)(p+40)=128ULL*1024*1024; /* freeram */
+          *(UINT64*)(p+64)=0; /* totalswap */
+          *(UINT64*)(p+72)=0; /* freeswap */
+          *(UINT16*)(p+104)=1; /* procs */
+          *(UINT32*)(p+108)=4096; /* mem_unit */
+        } return 0; }
     case 110: /* getppid */ return 1;
     case 111: /* getpgrp */ return 1;
     case 124: /* getsid */ return 1;
-    case 137: case 138: { /* statfs/fstatfs */ UINT8 *p=(UINT8*)(UINTN)((n==137)?a->rsi:a->rsi); if(p) for(int i=0;i<120;i++) p[i]=0; return 0; }
-    case 202: /* futex */ return (UINT64)-(INT64)38; /* ENOSYS */
+    case 137: case 138: { /* statfs/fstatfs */
+        UINT8 *p=(UINT8*)(UINTN)a->rsi;
+        if(p){
+            for(int i=0;i<120;i++) p[i]=0;
+            /* f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree */
+            *(UINT64*)(p+0) = 0x4d44; /* MSDOS_SUPER_MAGIC-ish */
+            *(UINT64*)(p+8) = 512;
+            *(UINT64*)(p+16)= 65536;
+            *(UINT64*)(p+24)= 32768;
+            *(UINT64*)(p+32)= 32768;
+            *(UINT64*)(p+40)= 1024;
+            *(UINT64*)(p+48)= 512;
+            *(UINT64*)(p+56)= 255; /* f_namelen */
+        }
+        return 0; }
+    case 202: { /* futex minimal */
+        UINT32 *uaddr=(UINT32*)(UINTN)a->rdi; int op=(int)a->rsi; UINT32 val=(UINT32)a->rdx;
+        int cmd = op & 127; /* mask PRIVATE/CLOCK_REALTIME */
+        if(cmd==0){ /* FUTEX_WAIT */
+            if(!uaddr) return (UINT64)-(INT64)14;
+            if(*uaddr != val) return (UINT64)-(INT64)11; /* EAGAIN */
+            /* no real wait; yield once and pretend woken */
+            extern void thread_yield(void); thread_yield();
+            return 0;
+        }
+        if(cmd==1) return 0; /* FUTEX_WAKE: 0 waiters */
+        if(cmd==9) return 0; /* FUTEX_WAIT_BITSET */
+        if(cmd==10) return 0; /* FUTEX_WAKE_BITSET */
+        return 0; /* other futex ops: no-op */
+    }
     case 263: { /* unlinkat */
         const char *path=(const char*)(UINTN)a->rsi; char tmp[SELF_PATH_MAX]; if(copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
-        int rc=s_unlink(tmp); return rc<0?(UINT64)-(INT64)2:0;
+        char raw[SELF_PATH_MAX]; int i=0; while(tmp[i]&&i<SELF_PATH_MAX-1){raw[i]=tmp[i];i++;} raw[i]=0;
+        if (!lemu_map_path(raw,sizeof(raw))) return (UINT64)-(INT64)13;
+        int rc=s_unlink(raw); return rc<0?(UINT64)-(INT64)2:0;
     }
-    case 293: /* pipe2 */ return (UINT64)-(INT64)38;
-    case 22: /* pipe */ return (UINT64)-(INT64)38;
-    case 23: /* select */ return 0;
+    case 293: { /* pipe2 */
+        int *fds=(int*)(UINTN)a->rdi; int tmp[2]; if(s_pipe(tmp)<0) return (UINT64)-(INT64)24;
+        fds[0]=tmp[0]; fds[1]=tmp[1]; return 0; }
+    case 22: { /* pipe */
+        int *fds=(int*)(UINTN)a->rdi; int tmp[2]; if(s_pipe(tmp)<0) return (UINT64)-(INT64)24;
+        fds[0]=tmp[0]; fds[1]=tmp[1]; return 0; }
+    case 23: /* select */ return 1;
+    case 32: /* dup */ { int old=(int)a->rdi; if(old>=0&&old<=2) return (UINT64)old; int r=s_dup(old,-1); if(r<0) return (UINT64)-(INT64)9; return (UINT64)r; }
+    case 33: /* dup2 */ { int oldfd=(int)a->rdi, newfd=(int)a->rsi; if(oldfd==newfd) return (UINT64)newfd; if(oldfd>=0&&oldfd<=2) return (UINT64)newfd; if(newfd>=0&&newfd<=2) return (UINT64)newfd; int r=s_dup(oldfd,newfd); if(r<0) return (UINT64)-(INT64)9; return (UINT64)newfd; }
+    case 292: /* dup3 */ { int oldfd=(int)a->rdi, newfd=(int)a->rsi; if(oldfd==newfd) return (UINT64)-(INT64)22; if(oldfd>=0&&oldfd<=2) return (UINT64)newfd; if(newfd>=0&&newfd<=2) return (UINT64)-(INT64)22; int r=s_dup(oldfd,newfd); if(r<0) return (UINT64)-(INT64)9; return (UINT64)newfd; }
+    case 72: { /* fcntl */
+        int fd=(int)a->rdi; int cmd=(int)a->rsi; int arg=(int)a->rdx; (void)arg;
+        if (cmd==0 || cmd==1030) { /* F_DUPFD / F_DUPFD_CLOEXEC */ int r=s_dup(fd,-1); if(r<0) return (UINT64)-(INT64)9; return (UINT64)r; }
+        if (cmd==1 || cmd==2 || cmd==3 || cmd==4) return 0; /* GETFD/SETFD/GETFL/SETFL */
+        return 0;
+    }
     case 25: /* mremap */ return (UINT64)-(INT64)38;
     case 56: /* clone */ return (UINT64)-(INT64)38;
-    case 61: /* wait4 */ return (UINT64)-(INT64)10;
+    case 61: { /* wait4 */ 
+        int *status=(int*)(UINTN)a->rsi; int options=(int)a->rdx;
+        /* no child processes in this minimal model; execve is synchronous */
+        (void)options;
+        if(status) *status=0;
+        return (UINT64)-(INT64)10; /* ECHILD */
+    }
     case 73: /* flock */ return 0;
     case 74: /* fsync */ return 0;
     case 75: /* fdatasync */ return 0;
@@ -1879,8 +2137,43 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     case 234: /* tgkill */ return 0;
     case 258: { /* mkdirat */
         const char *path=(const char*)(UINTN)a->rsi; char tmp[SELF_PATH_MAX]; if(copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
-        int rc=s_mkdir(tmp); return rc<0?(UINT64)-(INT64)5:0; }
-    case 332: /* statx */ return (UINT64)-(INT64)38;
+        char raw[SELF_PATH_MAX]; int i=0; while(tmp[i]&&i<SELF_PATH_MAX-1){raw[i]=tmp[i];i++;} raw[i]=0;
+        if (!lemu_map_path(raw,sizeof(raw))) return (UINT64)-(INT64)13;
+        int rc=s_mkdir(raw); return rc<0?(UINT64)-(INT64)5:0; }
+    case 332: { /* statx */
+        /* int dirfd, const char *path, flags, mask, struct statx *stx */
+        const char *path = (const char *)(UINTN)a->rsi; UINT8 *stx = (UINT8 *)(UINTN)a->r10;
+        int flags = (int)a->rdx;
+        if (!stx) return (UINT64)-(INT64)14;
+        for(int i=0;i<256;i++) stx[i]=0;
+        char tmp[SELF_PATH_MAX]; tmp[0]=0;
+        if (path && copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
+        /* AT_EMPTY_PATH = 0x1000 */
+        if ((flags & 0x1000) && (!tmp[0])) {
+            /* fstat-like on dirfd */
+            int fd = (int)a->rdi;
+            UINT32 mode = 0100644; UINT64 size = 0; UINT64 ino = 0;
+            if (fd==0||fd==1||fd==2) { mode = 0020660; ino = (UINT64)(fd + 3); }
+            else { SelfFile *f = handle(fd); if (!f) return (UINT64)-(INT64)9; size = f->size; if (f->kind!=SFK_FILE) mode=0020666; ino = f->clus ? (UINT64)f->clus : ((UINT64)fd + 0x100); }
+            *(UINT32*)(stx+0) = 0x00000fff; /* stx_mask */
+            *(UINT32*)(stx+4) = 512; /* blksize */
+            *(UINT64*)(stx+32) = ino;
+            *(UINT16*)(stx+28) = (UINT16)mode;
+            *(UINT64*)(stx+40) = size;
+            *(UINT64*)(stx+56) = (size + 511) / 512;
+            return 0;
+        }
+        int v = linux_vopen(tmp);
+        if (v >= 0) { SelfFile *f=handle(v); UINT64 sz=f?f->vlen:0; UINT64 ino = 0x7000+(UINT64)v; *(UINT32*)(stx+0)=0x00000fff; *(UINT32*)(stx+4)=512; *(UINT64*)(stx+32)=ino; *(UINT16*)(stx+28)=0020666; *(UINT64*)(stx+40)=sz; *(UINT64*)(stx+56)=(sz+511)/512; s_close(v); return 0; }
+        char raw[SELF_PATH_MAX]; int i=0; while(tmp[i]&&i<SELF_PATH_MAX-1){raw[i]=tmp[i];i++;} raw[i]=0;
+        if (!lemu_map_path(raw,sizeof(raw))) return (UINT64)-(INT64)13;
+        SelfPath sp; if (path_resolve(raw,&sp)!=ST_OK) return (UINT64)-(INT64)2;
+        Fat32Entry e; if (dir_find(sp.dir,sp.leaf,&e)!=ST_OK) return (UINT64)-(INT64)2;
+        UINT64 sz=e.size; UINT64 ino = e.first_cluster ? (UINT64)e.first_cluster : ((UINT64)sp.dir ^ 0x5000);
+        UINT32 mode = (e.attr&0x10)?0040755:0100644;
+        *(UINT32*)(stx+0)=0x00000fff; *(UINT32*)(stx+4)=512; *(UINT64*)(stx+32)=ino; *(UINT16*)(stx+28)=(UINT16)mode; *(UINT64*)(stx+40)=sz; *(UINT64*)(stx+56)=(sz+511)/512;
+        return 0;
+    }
     case 101: /* ptrace */ return (UINT64)-(INT64)38;
     case 109: /* setpgid */ return 0;
     case 112: /* setsid */ return 1;
@@ -1946,23 +2239,182 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     case 300: /* fanotify_init */ case 301: /* fanotify_mark */ return (UINT64)-(INT64)38;
     case 305: /* clock_adjtime */ return 0;
     case 307: /* sendmmsg */ return (UINT64)-(INT64)38;
+    case 175: /* init_module */ return (UINT64)-(INT64)38;
+    case 176: /* delete_module */ return (UINT64)-(INT64)38;
+    case 205: /* set_thread_area */ return (UINT64)-(INT64)38;
+    case 220: /* semtimedop */ return (UINT64)-(INT64)38;
+    case 240: /* mq_open */ return (UINT64)-(INT64)38;
+    case 241: /* mq_unlink */ return (UINT64)-(INT64)38;
+    case 242: /* mq_timedsend */ return (UINT64)-(INT64)38;
+    case 243: /* mq_timedreceive */ return (UINT64)-(INT64)38;
+    case 244: /* mq_notify */ return (UINT64)-(INT64)38;
+    case 245: /* mq_getsetattr */ return (UINT64)-(INT64)38;
+    case 246: /* kexec_load */ return (UINT64)-(INT64)38;
+    case 247: { /* waitid */ int *infop=(int*)(UINTN)a->rdx; if(infop) infop[0]=0; return (UINT64)-(INT64)10; }
+    case 259: /* mknodat */ return (UINT64)-(INT64)38;
+    case 264: { /* renameat (minimal copy+delete) */
+        const char *oldp=(const char*)(UINTN)a->rsi; const char *newp=(const char*)(UINTN)a->r10;
+        char ot[SELF_PATH_MAX], nt[SELF_PATH_MAX]; if(copy_user_str(ot,sizeof(ot),oldp)<0||copy_user_str(nt,sizeof(nt),newp)<0) return (UINT64)-(INT64)14;
+        char oraw[SELF_PATH_MAX], nraw[SELF_PATH_MAX]; int i=0; while(ot[i]&&i<SELF_PATH_MAX-1){oraw[i]=ot[i];i++;} oraw[i]=0; i=0; while(nt[i]&&i<SELF_PATH_MAX-1){nraw[i]=nt[i];i++;} nraw[i]=0;
+        if(!lemu_map_path(oraw,sizeof(oraw))) return (UINT64)-(INT64)13;
+        if(!lemu_map_path(nraw,sizeof(nraw))) return (UINT64)-(INT64)13;
+        int in=s_open(oraw, 0); if(in<0) return (UINT64)-(INT64)2;
+        extern void *kmalloc(UINTN size); extern void kfree(void *p);
+        UINT32 cap = 64*1024; UINT8 *buf=(UINT8*)kmalloc(cap); if(!buf){ s_close(in); return (UINT64)-(INT64)12; }
+        UINT32 total=0;
+        for(;;){ if(total==cap){ UINT32 ncap=cap*2; UINT8 *nb=(UINT8*)kmalloc(ncap); if(!nb){ kfree(buf); s_close(in); return (UINT64)-(INT64)12; } for(UINT32 k=0;k<total;k++) nb[k]=buf[k]; kfree(buf); buf=nb; cap=ncap; }
+            int r=s_read(in, buf+total, cap-total); if(r<=0) break; total += (UINT32)r; if((UINT32)r < cap-total) break; if(total>=8*1024*1024) break; }
+        s_close(in); s_unlink(nraw);
+        int out=s_open(nraw, 1|2); if(out<0){ kfree(buf); return (UINT64)-(INT64)2; }
+        UINT32 off=0; while(off<total){ int w=s_write(out, buf+off, total-off); if(w<=0){ s_close(out); kfree(buf); return (UINT64)-(INT64)5; } off+=(UINT32)w; }
+        s_close(out); kfree(buf); s_unlink(oraw); return 0;
+    }
+    case 265: /* linkat */ return (UINT64)-(INT64)38;
+    case 266: /* symlinkat */ return (UINT64)-(INT64)38;
+    case 272: /* unshare */ return (UINT64)-(INT64)38;
+    case 289: /* signalfd4 */ return (UINT64)-(INT64)38;
+    case 304: /* open_by_handle_at */ return (UINT64)-(INT64)38;
+    case 306: /* syncfs */ return 0;
+    case 308: /* setns */ return (UINT64)-(INT64)38;
+    case 310: /* process_vm_readv */ return (UINT64)-(INT64)38;
+    case 311: /* process_vm_writev */ return (UINT64)-(INT64)38;
+    case 312: /* kcmp */ return (UINT64)-(INT64)38;
+    case 313: /* finit_module */ return (UINT64)-(INT64)38;
+    case 316: { /* renameat2 (minimal copy+delete) */
+        const char *oldp=(const char*)(UINTN)a->rsi; const char *newp=(const char*)(UINTN)a->r10;
+        char ot[SELF_PATH_MAX], nt[SELF_PATH_MAX]; if(copy_user_str(ot,sizeof(ot),oldp)<0||copy_user_str(nt,sizeof(nt),newp)<0) return (UINT64)-(INT64)14;
+        char oraw[SELF_PATH_MAX], nraw[SELF_PATH_MAX]; int i=0; while(ot[i]&&i<SELF_PATH_MAX-1){oraw[i]=ot[i];i++;} oraw[i]=0; i=0; while(nt[i]&&i<SELF_PATH_MAX-1){nraw[i]=nt[i];i++;} nraw[i]=0;
+        if(!lemu_map_path(oraw,sizeof(oraw))) return (UINT64)-(INT64)13;
+        if(!lemu_map_path(nraw,sizeof(nraw))) return (UINT64)-(INT64)13;
+        int in=s_open(oraw, 0); if(in<0) return (UINT64)-(INT64)2;
+        extern void *kmalloc(UINTN size); extern void kfree(void *p);
+        UINT32 cap = 64*1024; UINT8 *buf=(UINT8*)kmalloc(cap); if(!buf){ s_close(in); return (UINT64)-(INT64)12; }
+        UINT32 total=0;
+        for(;;){ if(total==cap){ UINT32 ncap=cap*2; UINT8 *nb=(UINT8*)kmalloc(ncap); if(!nb){ kfree(buf); s_close(in); return (UINT64)-(INT64)12; } for(UINT32 k=0;k<total;k++) nb[k]=buf[k]; kfree(buf); buf=nb; cap=ncap; }
+            int r=s_read(in, buf+total, cap-total); if(r<=0) break; total += (UINT32)r; if((UINT32)r < cap-total) break; if(total>=8*1024*1024) break; }
+        s_close(in); s_unlink(nraw);
+        int out=s_open(nraw, 1|2); if(out<0){ kfree(buf); return (UINT64)-(INT64)2; }
+        UINT32 off=0; while(off<total){ int w=s_write(out, buf+off, total-off); if(w<=0){ s_close(out); kfree(buf); return (UINT64)-(INT64)5; } off+=(UINT32)w; }
+        s_close(out); kfree(buf); s_unlink(oraw); return 0;
+    }
+    case 317: /* seccomp */ return (UINT64)-(INT64)38;
+    case 320: /* kexec_file_load */ return (UINT64)-(INT64)38;
+    case 321: /* bpf */ return (UINT64)-(INT64)38;
+    case 325: /* mlock2 */ return 0;
+    case 449: /* futex_waitv */ return (UINT64)-(INT64)38;
+    case 450: /* set_mempolicy_home_node */ return (UINT64)-(INT64)38;
+    case 451: /* cachestat */ return (UINT64)-(INT64)38;
+    case 452: /* fchmodat2 */ return 0;
+    case 453: /* map_shadow_stack */ return (UINT64)-(INT64)38;
+    case 454: /* futex_wake */ return (UINT64)-(INT64)38;
+    case 455: /* futex_wait */ return (UINT64)-(INT64)38;
+    case 456: /* futex_requeue */ return (UINT64)-(INT64)38;
+    case 457: /* statmount */ return (UINT64)-(INT64)38;
+    case 458: /* listmount */ return (UINT64)-(INT64)38;
+    case 459: /* lsm_get_self_attr */ return (UINT64)-(INT64)38;
+    case 460: /* lsm_set_self_attr */ return (UINT64)-(INT64)38;
+    case 461: /* lsm_list_modules */ return (UINT64)-(INT64)38;
+    case 462: /* mseal */ return (UINT64)-(INT64)38;
+    case 463: /* uretprobe */ return (UINT64)-(INT64)38;
+    case 464: /* riscv_hwprobe */ return (UINT64)-(INT64)38;
+    case 465: /* lsm_get_self_attr2 */ return (UINT64)-(INT64)38;
+    case 466: /* lsm_set_self_attr2 */ return (UINT64)-(INT64)38;
+    case 467: /* open_tree_attr */ return (UINT64)-(INT64)38;
+    case 468: /* file_getattr */ return (UINT64)-(INT64)38;
+    case 469: /* file_setattr */ return (UINT64)-(INT64)38;
+    case 470: /* listns */ return (UINT64)-(INT64)38;
+    case 471: /* rseq_slice_yield */ return (UINT64)-(INT64)38;
+    case 472: /* sched_freeze */ return (UINT64)-(INT64)38;
+    case 473: /* sched_restore */ return (UINT64)-(INT64)38;
+    case 474: /* uprobe */ return (UINT64)-(INT64)38;
+    case 134: /* uselib */ return (UINT64)-(INT64)38;
+    case 174: /* create_module */ return (UINT64)-(INT64)38;
+    case 177: /* get_kernel_syms */ return (UINT64)-(INT64)38;
+    case 178: /* query_module */ return (UINT64)-(INT64)38;
+    case 180: /* nfsservctl */ return (UINT64)-(INT64)38;
+    case 181: /* getpmsg */ return (UINT64)-(INT64)38;
+    case 182: /* putpmsg */ return (UINT64)-(INT64)38;
+    case 183: /* afs_syscall */ return (UINT64)-(INT64)38;
+    case 184: /* tuxcall */ return (UINT64)-(INT64)38;
+    case 185: /* security */ return (UINT64)-(INT64)38;
+    case 303: /* name_to_handle_at */ return (UINT64)-(INT64)38;
+
     case 309: /* getcpu */ { UINT32 *c=(UINT32*)(UINTN)a->rdi; UINT32 *n=(UINT32*)(UINTN)a->rsi; if(c)*c=0; if(n)*n=0; return 0; }
     case 319: /* memfd_create */ return (UINT64)-(INT64)38;
-    case 322: /* execveat */ return (UINT64)-(INT64)38;
+    case 322: { /* execveat minimal, passes argv */
+        extern int lemu_run(const char *path);
+        extern int lemu_run_args(const char *path, int argc, const char **argv);
+        const char *path=(const char*)(UINTN)a->rsi;
+        UINT64 *argvp=(UINT64*)(UINTN)a->rdx;
+        char tmp[SELF_PATH_MAX]; if(copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
+        char raw[SELF_PATH_MAX]; int i=0; while(tmp[i]&&i<SELF_PATH_MAX-1){raw[i]=tmp[i];i++;} raw[i]=0;
+        if(!lemu_map_path(raw,sizeof(raw))) return (UINT64)-(INT64)13;
+        const char *av[16]; char abuf[16][128]; int ac=0;
+        if(argvp){ for(ac=0; ac<16; ac++){ UINT64 pv=argvp[ac]; if(!pv) break; if(copy_user_str(abuf[ac],sizeof(abuf[ac]),(const char*)(UINTN)pv)<0){ ac=0; break; } av[ac]=abuf[ac]; } }
+        int rc = (ac>0) ? lemu_run_args(raw, ac, av) : lemu_run(raw);
+        return (UINT64)-(INT64)(rc==0?0:2);
+    }
     case 323: /* userfaultfd */ return (UINT64)-(INT64)38;
     case 324: /* membarrier */ return 0;
     case 329: /* pkey_mprotect */ return 0;
     case 330: /* pkey_alloc */ return (UINT64)-(INT64)38;
     case 331: /* pkey_free */ return 0;
+    case 326: /* copy_file_range */ return (UINT64)-(INT64)38;
+    case 327: /* preadv2 */ return (UINT64)-(INT64)38;
+    case 333: /* io_pgetevents */ return (UINT64)-(INT64)38;
+    case 424: /* pidfd_send_signal */ return (UINT64)-(INT64)38;
+    case 425: /* io_uring_setup */ return (UINT64)-(INT64)38;
+    case 426: /* io_uring_enter */ return (UINT64)-(INT64)38;
+    case 427: /* io_uring_register */ return (UINT64)-(INT64)38;
+    case 434: /* pidfd_open */ return (UINT64)-(INT64)38;
+    case 436: /* close_range */ return 0;
+    case 437: /* openat2 */ return (UINT64)-(INT64)38;
+    case 438: /* pidfd_getfd */ return (UINT64)-(INT64)38;
+    case 440: /* process_madvise */ return (UINT64)-(INT64)38;
+    case 442: /* mount_setattr */ return (UINT64)-(INT64)38;
+    case 443: /* quotactl_fd */ return (UINT64)-(INT64)38;
+    case 444: /* landlock_create_ruleset */ return (UINT64)-(INT64)38;
+    case 445: /* landlock_add_rule */ return (UINT64)-(INT64)38;
+    case 446: /* landlock_restrict_self */ return 0;
+    case 448: /* process_mrelease */ return (UINT64)-(INT64)38;
     case 435: /* clone3 */ return (UINT64)-(INT64)38;
-    case 439: /* faccessat2 */ return 0;
+    case 439: { /* faccessat2 */
+        const char *path = (const char *)(UINTN)a->rsi;
+        char tmp[SELF_PATH_MAX]; if (copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
+        int v = linux_vopen(tmp); if (v>=0){ s_close(v); return 0; }
+        char raw[SELF_PATH_MAX]; int i=0; while(tmp[i]&&i<SELF_PATH_MAX-1){raw[i]=tmp[i];i++;} raw[i]=0;
+        if (!lemu_map_path(raw,sizeof(raw))) return (UINT64)-(INT64)13;
+        SelfPath sp; if (path_resolve(raw,&sp)!=ST_OK) return (UINT64)-(INT64)2;
+        Fat32Entry e; if (dir_find(sp.dir,sp.leaf,&e)!=ST_OK) return (UINT64)-(INT64)2;
+        return 0;
+    }
     case 441: /* epoll_pwait2 */ return 0;
-    case 435+2: /* 437 openat2 */ return (UINT64)-(INT64)38;
-    case 7: /* poll */ return 1;
+
+    case 7:
+    case 271: { /* poll / ppoll */
+        struct { int fd; short events; short revents; } *pf = (void*)(UINTN)a->rdi;
+        UINT64 nf = a->rsi; int timeout = (int)a->rdx;
+        int ready = 0;
+        for(UINT64 i=0;i<nf;i++){
+            pf[i].revents = 0;
+            int fd = pf[i].fd;
+            short want = pf[i].events;
+            if(fd >= 128 && fd < 136){
+                x11_pump();
+                pf[i].revents = want ? want : (short)(1|4);
+                ready++;
+            } else {
+                pf[i].revents = want ? want : 1;
+                ready++;
+            }
+        }
+        if(ready==0 && timeout!=0){ extern void thread_yield(void); thread_yield(); }
+        return (UINT64)ready;
+    }
     case 26: /* msync */ return 0;
-    case 34: /* pause */ return (UINT64)-(INT64)38;
+    case 34: /* pause */ { extern void thread_yield(void); thread_yield(); return (UINT64)-(INT64)4; }
     case 37: /* alarm */ return 0;
-    case 38: /* setitimer */ return 0;
+    case 38: /* setitimer */ { UINT8 *o=(UINT8*)(UINTN)a->rdx; if(o) for(int i=0;i<32;i++) o[i]=0; return 0; }
     case 36: /* getitimer */ { UINT8 *p=(UINT8*)(UINTN)a->rsi; if(p) for(int i=0;i<32;i++) p[i]=0; return 0; }
     case 58: /* vfork */ return (UINT64)-(INT64)38;
     case 64: /* semget */ return (UINT64)-(INT64)38;
@@ -1999,14 +2451,70 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     }
     case 45: { /* recvfrom */
         int fd=(int)a->rdi; void *buf=(void*)(UINTN)a->rsi; int len=(int)a->rdx;
-        if(fd>=128&&fd<136){ x11_pump(); int rc=x11_client_poll(fd-128,buf,len); if(rc<0) return (UINT64)-(INT64)11; return (UINT64)rc; }
+        if(fd>=128&&fd<136){
+            x11_pump(); int rc=x11_client_poll(fd-128,buf,len);
+            if(rc<=0){ for(int w=0; w<200 && rc<=0; w++){ extern void thread_yield(void); thread_yield(); x11_pump(); rc=x11_client_poll(fd-128,buf,len); } }
+            if(rc<=0) return (UINT64)-(INT64)11;
+            return (UINT64)rc;
+        }
         return (UINT64)-(INT64)38;
     }
-    case 43: /* accept */ case 46: /* sendmsg */ case 47: /* recvmsg */ case 48: /* shutdown */
-    case 49: /* bind */ case 50: /* listen */ case 51: /* getsockname */ case 52: /* getpeername */
-    case 53: /* socketpair */ return (UINT64)-(INT64)38;
+    case 46: { /* sendmsg */
+        int fd=(int)a->rdi;
+        if(fd>=128&&fd<136){
+            struct { void *name; UINT32 namelen; UINT32 _pad; void *iov; UINT64 iovlen; void *control; UINT64 controllen; int flags; } *msg=(void*)(UINTN)a->rsi;
+            if(!msg) return (UINT64)-(INT64)14;
+            struct { const void *base; UINT64 len; } *iov=(void*)msg->iov;
+            long total=0; for(UINT64 i=0;i<msg->iovlen && i<16;i++){ if(!iov[i].base||!iov[i].len) continue; int rc=x11_client_feed(fd-128,iov[i].base,(int)iov[i].len); if(rc<0) return (UINT64)-(INT64)5; total+=rc; }
+            return (UINT64)total;
+        }
+        return (UINT64)-(INT64)38;
+    }
+    case 47: { /* recvmsg */
+        int fd=(int)a->rdi;
+        if(fd>=128&&fd<136){
+            struct { void *name; UINT32 namelen; UINT32 _pad; void *iov; UINT64 iovlen; void *control; UINT64 controllen; int flags; } *msg=(void*)(UINTN)a->rsi;
+            if(!msg) return (UINT64)-(INT64)14;
+            struct { void *base; UINT64 len; } *iov=(void*)msg->iov;
+            x11_pump(); long total=0;
+            for(UINT64 i=0;i<msg->iovlen && i<16;i++){ if(!iov[i].base||!iov[i].len) continue; int rc=x11_client_poll(fd-128,iov[i].base,(int)iov[i].len); if(rc>0){ total+=rc; break; } }
+            if(total<=0){ for(int w=0; w<200 && total<=0; w++){ extern void thread_yield(void); thread_yield(); x11_pump(); for(UINT64 i=0;i<msg->iovlen && i<16;i++){ if(!iov[i].base||!iov[i].len) continue; int rc=x11_client_poll(fd-128,iov[i].base,(int)iov[i].len); if(rc>0){ total+=rc; break; } } } }
+            if(total<=0) return (UINT64)-(INT64)11;
+            return (UINT64)total;
+        }
+        return (UINT64)-(INT64)38;
+    }
+    case 43: /* accept */ case 48: /* shutdown */
+    case 49: /* bind */ case 50: /* listen */ case 53: /* socketpair */ return (UINT64)-(INT64)38;
+    case 51: /* getsockname */ case 52: /* getpeername */ {
+        int fd=(int)a->rdi; if(fd>=128&&fd<136){
+            UINT8 *addr=(UINT8*)(UINTN)a->rsi; UINT32 *lenp=(UINT32*)(UINTN)a->rdx;
+            if(addr && lenp && *lenp>=2){ addr[0]=1; addr[1]=0; if(*lenp>2) addr[2]=0; *lenp=2; }
+            return 0;
+        }
+        return (UINT64)-(INT64)38;
+    }
     case 54: /* setsockopt */ case 55: /* getsockopt */ return 0;
-    case 59: /* execve */ return (UINT64)-(INT64)38;
+    case 59: { /* execve (minimal: run ELF in-place, passes argv) */
+        extern int lemu_run(const char *path);
+        extern int lemu_run_args(const char *path, int argc, const char **argv);
+        const char *path=(const char*)(UINTN)a->rdi;
+        UINT64 *argvp=(UINT64*)(UINTN)a->rsi;
+        char tmp[SELF_PATH_MAX]; if(copy_user_str(tmp,sizeof(tmp),path)<0) return (UINT64)-(INT64)14;
+        char raw[SELF_PATH_MAX]; int i=0; while(tmp[i]&&i<SELF_PATH_MAX-1){raw[i]=tmp[i];i++;} raw[i]=0;
+        if(!lemu_map_path(raw,sizeof(raw))) return (UINT64)-(INT64)13;
+        /* collect argv */
+        const char *av[16]; char abuf[16][128]; int ac=0;
+        if(argvp){
+            for(ac=0; ac<16; ac++){
+                UINT64 p=argvp[ac]; if(!p) break;
+                if(copy_user_str(abuf[ac],sizeof(abuf[ac]),(const char*)(UINTN)p)<0){ ac=0; break; }
+                av[ac]=abuf[ac];
+            }
+        }
+        int rc = (ac>0) ? lemu_run_args(raw, ac, av) : lemu_run(raw);
+        return (UINT64)-(INT64)(rc==0?0:2);
+    }
     case 62: /* kill */ return 0;
     case 77: /* ftruncate */ return 0;
     case 81: /* fchdir */ return 0;
@@ -2032,11 +2540,10 @@ UINT64 linux_syscall_dispatch(LinuxSyscallArgs *a) {
     case 221: /* fadvise64 */ return 0;
     case 229: /* clock_getres */ { UINT64 *ts=(UINT64*)(UINTN)a->rsi; if(ts){ts[0]=0;ts[1]=1000000;} return 0; }
     case 270: /* pselect6 */ return 0;
-    case 271: /* ppoll */ return 1;
     case 274: /* get_robust_list */ return (UINT64)-(INT64)38;
     case 280: /* utimensat */ return 0;
     case 281: /* epoll_pwait */ case 284: /* eventfd */ case 288: /* accept4 */
-    case 290: /* eventfd2 */ case 291: /* epoll_create1 */ case 292: /* dup3 */ return (UINT64)-(INT64)38;
+    case 290: /* eventfd2 */ case 291: /* epoll_create1 */ return (UINT64)-(INT64)38;
     case 314: /* sched_setattr */ return 0;
     case 315: /* sched_getattr */ return (UINT64)-(INT64)38;
     case 328: /* pwritev2 */ return (UINT64)-(INT64)38;
@@ -2194,6 +2701,20 @@ static void s_delay(UINT32 ms) {
     if (ms > 5000) ms = 5000;
     extern void kernel_stall(UINT64 us);
     x11_pump();
+    if (g_win.active) {
+        /* cooperative: yield to desktop so keybinds stay alive.
+         * Budget cap: at most ~200ms of busy work before a yield. */
+        UINT32 left = ms;
+        while (left > 0) {
+            UINT32 chunk = left > 8 ? 8 : left;
+            kernel_stall((UINT64)chunk * 1000ULL);
+            left -= chunk;
+            x11_pump();
+            thread_yield();
+            if (g_win.close_req) { self_user_kill(); }
+        }
+        return;
+    }
     UINT32 left = ms;
     while (left > 0) {
         UINT32 chunk = left > 10 ? 10 : left;
@@ -2203,21 +2724,39 @@ static void s_delay(UINT32 ms) {
     }
 }
 
-static int  s_gw(void)              { return gfx_width(); }
-static int  s_gh(void)              { return gfx_height(); }
-static void s_rect(int x, int y, int w, int h, UINT32 c) { gfx_fill_rect(x, y, w, h, c); }
+static int  s_gw(void)              { return g_win.active ? g_win.w : gfx_width(); }
+static int  s_gh(void)              { return g_win.active ? g_win.h : gfx_height(); }
+static void s_rect(int x, int y, int w, int h, UINT32 c) {
+    if (g_win.active) { gfx_target_set(g_win.pix, g_win.w, g_win.h); gfx_fill_rect(x,y,w,h,c); gfx_target_clear(); }
+    else gfx_fill_rect(x, y, w, h, c);
+}
 static void s_str(const char *s, int x, int y, UINT32 c) {
     static char b[512];
     if (copy_user_str(b, sizeof(b), s) < 0) return;
-    gfx_draw_string(b, x, y, c);
+    if (g_win.active) { gfx_target_set(g_win.pix, g_win.w, g_win.h); gfx_draw_string(b, x, y, c); gfx_target_clear(); }
+    else gfx_draw_string(b, x, y, c);
 }
 static void s_strs(const char *s, int x, int y, int sc, UINT32 c) {
     static char b[256];
     if (copy_user_str(b, sizeof(b), s) < 0) return;
-    gfx_draw_string_scaled(b, x, y, sc, c);
+    if (g_win.active) { gfx_target_set(g_win.pix, g_win.w, g_win.h); gfx_draw_string_scaled(b, x, y, sc, c); gfx_target_clear(); }
+    else gfx_draw_string_scaled(b, x, y, sc, c);
 }
-static void s_present(void)         { gfx_present(); }
+static void s_present(void) {
+    if (g_win.active) {
+        if (g_win.close_req) { self_user_kill(); }
+        thread_yield(); return;    /* window host blits the surface */
+    }
+    gfx_present();
+}
 static int  s_upload(void *src, int w, int h, int stride) {
+    if (g_win.active) {
+        if (!src || w<=0 || h<=0 || stride < w) return 0;
+        gfx_target_set(g_win.pix, g_win.w, g_win.h);
+        gfx_upload(src, w, h, stride);
+        gfx_target_clear();
+        return 1;
+    }
     return gfx_upload(src, w, h, stride);
 }
 static UINT64 s_tsc(void)           { return net_tsc(); }
@@ -2533,6 +3072,15 @@ static int  s_readkey(EFI_INPUT_KEY *out) {
         ptr_reject_dbg(out, sizeof(EFI_INPUT_KEY), "read_key");
         return -1;
     }
+    if (g_win.active) {
+        if (g_win.close_req) { self_user_kill(); }
+        if (g_win.qh != g_win.qt) {
+            *out = g_win.q[g_win.qh];
+            g_win.qh = (g_win.qh + 1) % SELF_WIN_Q;
+            return 0;
+        }
+        return -1; /* no key queued -> non-blocking miss, like kbd */
+    }
     return kbd_read_key(out) ? 0 : -1;
 }
 static void *s_malloc(UINTN n)      { return kmalloc(n); }
@@ -2584,11 +3132,13 @@ static int s_audio_volume(int pct) {
     return ST_OK;
 }
 
-static void s_drect(int x, int y, int w, int h, UINT32 c) { gfx_draw_rect(x, y, w, h, c); }
-static void s_fcirc(int cx, int cy, int r, UINT32 c) { gfx_fill_circle(cx, cy, r, c); }
-static void s_dcirc(int cx, int cy, int r, UINT32 c) { gfx_draw_circle(cx, cy, r, c); }
-static void s_fell(int cx, int cy, int rx, int ry, UINT32 c) { gfx_fill_ellipse(cx, cy, rx, ry, c); }
-static void s_frr(int x, int y, int w, int h, int r, UINT32 c) { gfx_fill_rounded_rect(x, y, w, h, r, c); }
+#define SW_GFX(fn, ...) do { if (g_win.active) { gfx_target_set(g_win.pix,g_win.w,g_win.h); fn(__VA_ARGS__); gfx_target_clear(); } else fn(__VA_ARGS__); } while(0)
+static void s_drect(int x, int y, int w, int h, UINT32 c) { SW_GFX(gfx_draw_rect, x,y,w,h,c); }
+static void s_fcirc(int cx, int cy, int r, UINT32 c) { SW_GFX(gfx_fill_circle, cx,cy,r,c); }
+static void s_dcirc(int cx, int cy, int r, UINT32 c) { SW_GFX(gfx_draw_circle, cx,cy,r,c); }
+static void s_fell(int cx, int cy, int rx, int ry, UINT32 c) { SW_GFX(gfx_fill_ellipse, cx,cy,rx,ry,c); }
+static void s_frr(int x, int y, int w, int h, int r, UINT32 c) { SW_GFX(gfx_fill_rounded_rect, x,y,w,h,r,c); }
+#undef SW_GFX
 
  
 static MouseState g_self_mouse;
@@ -3501,6 +4051,43 @@ int self_exec_loaded(UINT64 entry, UINT64 img_base, UINT64 img_limit,
 static int self_run_mode_inner(const char *path, int mode);
 
  
+/* Run a .self inside a windowed host surface on a cooperative thread. */
+typedef struct { char path[128]; int w, h; } SelfWinLaunch;
+static void selfwin_thread(void *arg) {
+    SelfWinLaunch *l = (SelfWinLaunch *)arg;
+    char path[128];
+    for (int i=0;i<127 && l->path[i];i++) path[i]=l->path[i];
+    path[127] = 0;
+    /* set up surface (one windowed program at a time) */
+    g_win.w = l->w; g_win.h = l->h;
+    g_win.pix = (UINT32*)kmalloc((UINTN)g_win.w * (UINTN)g_win.h * 4);
+    if (g_win.pix) {
+        for (UINTN i=0;i<(UINTN)g_win.w*(UINTN)g_win.h;i++) g_win.pix[i]=0x0B0E14;
+        g_win.qh = g_win.qt = 0;
+        g_win.close_req = 0;
+        g_win.active = 1;
+        self_run(path);
+        g_win.active = 0;
+    }
+    g_win.done = 1;
+    thread_exit();
+}
+static SelfWinLaunch g_win_launch;
+int self_win_launch(const char *path, int w, int h) {
+    if (g_win.active) return -1;          /* one windowed program at a time */
+    if (!path || !path[0]) return -1;
+    if (w < 160) w = 640;
+    if (h < 120) h = 400;
+    if (w > 1280) w = 1280;
+    if (h > 900) h = 900;
+    for (int i=0;i<127 && path[i];i++) g_win_launch.path[i]=path[i];
+    g_win_launch.path[127]=0;
+    g_win_launch.w=w; g_win_launch.h=h;
+    g_win.done = 0;
+    if (!thread_create("StrangeELF", selfwin_thread, &g_win_launch)) return -2;
+    return 0;
+}
+
 int self_run_mode(const char *path, int mode) {
     int saved = g_run_mode;
 

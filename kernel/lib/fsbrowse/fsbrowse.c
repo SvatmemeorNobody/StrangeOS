@@ -29,6 +29,21 @@ static void fsb_cpy(char *dst, int max, const char *src) {
     dst[i] = 0;
 }
 
+static int fsb_less(Fat32Entry *a, Fat32Entry *b){
+    int da = (a->attr & 0x10) ? 1 : 0;
+    int db = (b->attr & 0x10) ? 1 : 0;
+    if(da!=db) return da>db; /* dirs first */
+    const char *sa=a->name, *sb=b->name;
+    while(*sa && *sb){
+        char ca=*sa, cb=*sb;
+        if(ca>='A'&&ca<='Z') ca=(char)(ca-'A'+'a');
+        if(cb>='A'&&cb<='Z') cb=(char)(cb-'A'+'a');
+        if(ca!=cb) return (unsigned char)ca < (unsigned char)cb;
+        sa++; sb++;
+    }
+    return *sa==0 && *sb!=0;
+}
+
 int fsb_list(Fat32 *fs, UINT32 dir, Fat32Entry *out, int max) {
     if (!fs || !out || max <= 0) return 0;
     int raw = fat32_list(fs, dir, out, max);
@@ -37,6 +52,12 @@ int fsb_list(Fat32 *fs, UINT32 dir, Fat32Entry *out, int max) {
     int n = 0;
     for (int i = 0; i < raw && n < max; i++)
         if (!fsb_hidden(&out[i])) out[n++] = out[i];
+    /* stable-ish insertion sort: dirs first, then name */
+    for(int i=1;i<n;i++){
+        Fat32Entry key = out[i]; int j=i-1;
+        while(j>=0 && fsb_less(&key, &out[j])){ out[j+1]=out[j]; j--; }
+        out[j+1]=key;
+    }
     return n;
 }
 

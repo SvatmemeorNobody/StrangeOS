@@ -989,8 +989,19 @@ int net_init(void) {
             UINT16 device = (UINT16)(id >> 16);
             if (vendor == 0xFFFF) continue;
             if (vendor != 0x8086) continue;
+            /* expanded Intel e1000/e1000e compatibility list */
             if (device != 0x100E && device != 0x100F && device != 0x153A
-             && device != 0x10D3 && device != 0x1004 && device != 0x1008) continue;
+             && device != 0x10D3 && device != 0x1004 && device != 0x1008
+             && device != 0x10C9 && device != 0x10A7 && device != 0x10A9
+             && device != 0x107C && device != 0x107D && device != 0x107E
+             && device != 0x107F && device != 0x1019 && device != 0x101A
+             && device != 0x101D && device != 0x101E && device != 0x1026
+             && device != 0x1027 && device != 0x1028 && device != 0x1502
+             && device != 0x1503 && device != 0x153B && device != 0x1559
+             && device != 0x15A0 && device != 0x15A1 && device != 0x15A2
+             && device != 0x15A3 && device != 0x156F && device != 0x1570
+             && device != 0x1A1C && device != 0x1A1D && device != 0x1A1E
+             && device != 0x1A1F) continue;
 
             UINT32 cmd = pci_read(0, dev, fn, 0x04);
             cmd |= 0x0006;
@@ -1016,6 +1027,19 @@ int net_init(void) {
 
 g_ready = 1;
             return 0;
+        }
+    }
+    /* detection pass for common unsupported NICs (compat visibility) */
+    for (int dev = 0; dev < 32; dev++) {
+        for (int fn = 0; fn < 8; fn++) {
+            UINT32 id = pci_read(0, dev, fn, 0);
+            UINT16 vendor = (UINT16)(id & 0xFFFF);
+            UINT16 device = (UINT16)(id >> 16);
+            if (vendor == 0xFFFF) continue;
+            if (vendor == 0x10EC && (device == 0x8139 || device == 0x8168 || device == 0x8169 || device == 0x8136)) {
+                /* Realtek NIC detected but driver not implemented yet */
+                return -4;
+            }
         }
     }
     return -3;

@@ -2,6 +2,7 @@
 #include "../../kernel.h"
 #include "../../lib/gfx/gfx.h"
 #include "../../lib/theme/theme.h"
+#include "lib/i18n/i18n.h"
 #include "../../lib/sysconfig/sysconf.h"
 #include "../../hw/kbd.h"
 #include "../../lib/driver/driver.h"
@@ -31,9 +32,10 @@ enum { TAB_PERSONALIZE = 0, TAB_SYSTEM, TAB_LEMU, TAB_ABOUT, TAB_N };
 #define SC_PGDN  0x08
 #define SC_ESC   0x17
 
-#define SYS_ROWS 4
+#define SYS_ROWS 5
 
 static const char *g_tab_name[TAB_N] = { "Personalization", "System", "LEmu", "About" };
+static void settings_localize(void){ g_tab_name[0]=i18n_t("Personalization","Персонализация"); g_tab_name[1]=i18n_t("System","Система"); g_tab_name[2]="LEmu"; g_tab_name[3]=i18n_t("About","О системе"); }
 
 typedef struct {
     int tab;
@@ -231,7 +233,7 @@ static void lemu_download_thread(void *arg){
     SettingsState *st = (SettingsState*)arg;
     st->lemu_busy = 1; st->lemu_done = 0; st->lemu_ok = 0; st->lemu_fail = 0;
     lemu_set_status(st, "Checking internet...");
-    lemu_set_detail(st, "ONLY when internet is available. Download once.");
+    lemu_set_detail(st, i18n_t("ONLY when internet is available. Download once.","ТОЛЬКО при наличии интернета. Скачивание один раз."));
     if (!net_ready()) { lemu_set_status(st, "No internet / network not ready."); lemu_set_detail(st, "Connect network, then try again."); st->lemu_busy=0; st->lemu_done=1; return; }
     if (!g_root_fs) { lemu_set_status(st, "No filesystem."); st->lemu_busy=0; st->lemu_done=1; return; }
     UINT32 layers = lemu_ensure_dir(g_root_fs->root_cluster, "LAYERS");
@@ -326,76 +328,88 @@ static void settings_draw(Window *w, int cx, int cy, int cw, int ch) {
 
             gfx_draw_string(th->name, r.x + 48, r.y + 15, T->win_text);
             if (theme_at(i) == theme_current())
-                gfx_draw_string("Active", r.x + r.w - 64, r.y + 15, T->accent);
+                gfx_draw_string(i18n_t("Active","Активна"), r.x + r.w - 64, r.y + 15, T->accent);
 
             y += row_h + gap;
             if (i + 1 >= max_rows) break;
         }
         for (int i = count; i < 16; i++) st->theme_hit[i] = (Rect){0,0,0,0,0};
 
-        gfx_draw_string("Click a theme to apply. Up/Down + Enter also work.", content_x, cy + ch - 20, T->win_text_dim);
+        gfx_draw_string(i18n_t("Click a theme to apply. Up/Down + Enter also work.","Нажмите на тему для применения. Работают Up/Down + Enter."), content_x, cy + ch - 20, T->win_text_dim);
 
     } else if (st->tab == TAB_SYSTEM) {
-        draw_section_title(T, content_x, y, "Security");
+        draw_section_title(T, content_x, y, i18n_t("Security","Безопасность"));
         y += 20;
 
         {
             Rect r = { content_x, y, content_w, 52, 0 };
             st->toggle_hit[0] = r;
-            toggle_row(T, r, "Allow kernel apps",
+            toggle_row(T, r, i18n_t("Allow kernel apps","Разрешить kernel apps"),
                        sysconf_allow_kernel_apps(),
-                       "Allow exec --full to run a .self at ring 0 (default: off).",
+                       i18n_t("Allow exec --full to run a .self at ring 0 (default: off).","Разрешить exec --full запускать .self в ring 0 (по умолчанию: выкл)."),
                        st->sel_row == 0);
             y += 60;
         }
 
-        gfx_draw_string("AUTORUN.FULL is not affected: it is an ESP file.", content_x, y, T->win_text_dim);
+        gfx_draw_string(i18n_t("AUTORUN.FULL is not affected: it is an ESP file.","AUTORUN.FULL не затрагивается: это файл ESP."), content_x, y, T->win_text_dim);
         y += 24;
 
-        draw_section_title(T, content_x, y, "Interface");
+        draw_section_title(T, content_x, y, i18n_t("Interface","Интерфейс"));
         y += 20;
 
         {
             Rect r = { content_x, y, content_w, 52, 1 };
             st->toggle_hit[1] = r;
-            toggle_row(T, r, "Show version in UI",
+            toggle_row(T, r, i18n_t("Show version in UI","Показывать версию в UI"),
                        sysconf_show_version(),
-                       "Show StrangeOS version in login, shell, and branding.",
+                       i18n_t("Show StrangeOS version in login, shell, and branding.","Показывать версию StrangeOS в логине, shell и брендинге."),
                        st->sel_row == 1);
             y += 60;
         }
 
-        draw_section_title(T, content_x, y, "Files and clock");
+        draw_section_title(T, content_x, y, i18n_t("Files and clock","Файлы и часы"));
         y += 20;
 
         {
             Rect r = { content_x, y, content_w, 52, 2 };
             st->toggle_hit[2] = r;
-            toggle_row(T, r, "Show 8.3 aliases in file manager",
+            toggle_row(T, r, i18n_t("Show 8.3 aliases in file manager","Показывать 8.3 алиасы в менеджере файлов"),
                        sysconf_get_int("show_8_3_aliases", 0),
-                       "Show short FAT names alongside long names.",
+                       i18n_t("Show short FAT names alongside long names.","Показывать короткие FAT-имена рядом с длинными."),
                        st->sel_row == 2);
             y += 60;
         }
         {
             Rect r = { content_x, y, content_w, 52, 3 };
             st->toggle_hit[3] = r;
-            toggle_row(T, r, "Show seconds in taskbar clock",
+            toggle_row(T, r, i18n_t("Show seconds in taskbar clock","Показывать секунды в часах"),
                        sysconf_get_int("show_seconds", 0),
-                       "Add :SS to the taskbar clock.",
+                       i18n_t("Add :SS to the taskbar clock.","Добавить :SS к часам в панели."),
                        st->sel_row == 3);
+            y += 60;
+        }
+
+        draw_section_title(T, content_x, y, i18n_t("Language", "Язык"));
+        y += 20;
+        {
+            Rect r = { content_x, y, content_w, 52, 4 };
+            st->toggle_hit[4] = r;
+            toggle_row(T, r, i18n_t("Russian language (RU)", "Русский язык (RU)"),
+                       sysconf_lang_ru(),
+                       i18n_t("Switch interface language (RU/EN) and keyboard layout.", "Переключить язык интерфейса (RU/EN) и раскладку."),
+                       st->sel_row == 4);
             y += 60;
         }
 
         draw_section_title(T, content_x, y, "LEmu");
         y += 18;
-        gfx_draw_string("LEmu settings moved to the LEmu tab.", content_x, y, T->win_text_dim);
+        gfx_draw_string(i18n_t("LEmu settings moved to the LEmu tab.","Настройки LEmu перенесены во вкладку LEmu."), content_x, y, T->win_text_dim);
         y += 24;
 
         gfx_draw_string("Click a row or use Up/Down + Enter/Space.", content_x, cy + ch - 20, T->win_text_dim);
 
     } else if (st->tab == TAB_LEMU) {
-        draw_section_title(T, content_x, y, "LEmu / Layers");
+        draw_section_title(T, content_x, y, i18n_t("LEmu / Layers","LEmu / Слои"));
         y += 20;
         gfx_fill_rounded_rect(content_x, y, content_w, 92, 10, T->tile_bg);
         int mode = sysconf_lemu_mode();
@@ -424,11 +438,11 @@ static void settings_draw(Window *w, int cx, int cy, int cw, int ch) {
         /* download */
         draw_section_title(T, content_x, y, "Dynamic libraries");
         y += 18;
-        gfx_draw_string("Download once from GitHub repo (only when internet is available).", content_x, y, T->win_text_dim);
+        gfx_draw_string(i18n_t("Download once from GitHub repo (only when internet is available).","Скачать один раз из GitHub (только при наличии интернета)."), content_x, y, T->win_text_dim);
         y += 20;
         st->lemu_btn_dl = (Rect){content_x, y, 260, 34, 0};
         gfx_fill_rounded_rect(st->lemu_btn_dl.x, st->lemu_btn_dl.y, st->lemu_btn_dl.w, st->lemu_btn_dl.h, 8, st->lemu_busy?T->win_border:T->accent);
-        gfx_draw_string("Download Dynamic Libraries", st->lemu_btn_dl.x+18, st->lemu_btn_dl.y+10, st->lemu_busy?T->win_text_dim:T->panel_bg);
+        gfx_draw_string(i18n_t("Download Dynamic Libraries","Скачать динамические библиотеки"), st->lemu_btn_dl.x+18, st->lemu_btn_dl.y+10, st->lemu_busy?T->win_text_dim:T->panel_bg);
         y += 46;
         gfx_draw_string("Files saved to /LAYERS/LEMU and kept on disk:", content_x, y, T->win_text_dim);
         y += 18;
@@ -466,10 +480,17 @@ static void apply_theme_choice(int idx) {
 }
 
 static void toggle_sys_row(SettingsState *st, int row) {
+    extern void kbd_set_lang_ru(int on);
     if (row == 0) sysconf_set_int(SYSCONF_ALLOW_KERNEL_APPS, !sysconf_allow_kernel_apps());
     else if (row == 1) sysconf_set_int(SYSCONF_SHOW_VERSION, !sysconf_show_version());
     else if (row == 2) sysconf_set_int("show_8_3_aliases", !sysconf_get_int("show_8_3_aliases", 0));
     else if (row == 3) sysconf_set_int("show_seconds", !sysconf_get_int("show_seconds", 0));
+    else if (row == 4) {
+        int ru = !sysconf_lang_ru();
+        sysconf_set("lang", ru ? "ru" : "en");
+        kbd_set_lang_ru(ru);
+        settings_localize();
+    }
     (void)st;
 }
 
@@ -482,7 +503,7 @@ static int settings_key(Window *w, EFI_INPUT_KEY *key) {
         if (key->UnicodeChar == '\r') {
             st->pw[st->pw_len] = 0;
             if (sysconf_lemu_set_sandbox(0, st->pw) == 0) { st->pw_mode = 0; st->pw_len = 0; st->pw[0]=0; st->pw_msg[0]=0; }
-            else { const char *m="Wrong/empty password"; int i=0; while(m[i]&&i<63){st->pw_msg[i]=m[i];i++;} st->pw_msg[i]=0; st->pw_len=0; st->pw[0]=0; }
+            else { const char *m=i18n_t("Wrong/empty password","Неверный/пустой пароль"); int i=0; while(m[i]&&i<63){st->pw_msg[i]=m[i];i++;} st->pw_msg[i]=0; st->pw_len=0; st->pw[0]=0; }
             return 1;
         }
         if (key->UnicodeChar == '\b') { if (st->pw_len>0) { st->pw_len--; st->pw[st->pw_len]=0; } return 1; }
@@ -555,7 +576,7 @@ static void settings_mouse(Window *w, int mx, int my, int kind) {
         if (rect_hit(st->lemu_btn_sandbox, mx, my)) { sysconf_lemu_set_mode(LEMU_MODE_SANDBOX, 0); return; }
         if (rect_hit(st->lemu_btn_off, mx, my)) {
             st->pw_mode = 1; st->pw_len = 0; st->pw[0]=0; st->pw_msg[0]=0;
-            if (!sysconf_lemu_has_password()) { const char *m="Set new password to disable LEmu"; int i=0; while(m[i]&&i<63){st->pw_msg[i]=m[i];i++;} st->pw_msg[i]=0; }
+            if (!sysconf_lemu_has_password()) { const char *m=i18n_t("Set new password to disable LEmu","Задайте пароль для отключения LEmu"); int i=0; while(m[i]&&i<63){st->pw_msg[i]=m[i];i++;} st->pw_msg[i]=0; }
             return;
         }
         if (rect_hit(st->lemu_btn_dl, mx, my)) { lemu_start_download(st); return; }

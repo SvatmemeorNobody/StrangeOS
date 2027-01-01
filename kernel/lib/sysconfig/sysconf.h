@@ -27,6 +27,11 @@ int sysconf_allow_kernel_apps(void);
 #define SYSCONF_SHOW_VERSION "show_version"
 int sysconf_show_version(void);
 
+/* Language: "en" (default) or "ru" */
+#define SYSCONF_LANG "lang"
+int sysconf_lang_ru(void); /* 1 = Russian */
+int sysconf_set_lang(const char *lang);
+
  
 int sysconf_login_required(void);
 int sysconf_login_check(const char *user, const char *pass);

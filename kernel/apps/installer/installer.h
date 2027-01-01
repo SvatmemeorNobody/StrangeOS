@@ -19,6 +19,7 @@ int  installer_mount_esp(Fat32 *fs, AtaDevice *dev);
 
  
 int  installer_write_record(UINT32 lba, const char *scheme, int cleared);
+int  installer_install_files(UINT32 target_lba);
 
  
 int  installer_run(void);

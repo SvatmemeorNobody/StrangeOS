@@ -19,6 +19,10 @@ void   gfx_init(void);
 int    gfx_upload(void *src, int w, int h, int stride);
 
 void   gfx_set_buffers(void *wall_buf, void *work_buf, UINTN size);
+/* Redirect all primitives into a caller-owned surface (w*h*4, packed, stride=w).
+ * gfx_width()/gfx_height() report the surface size while active. */
+void   gfx_target_set(void *fb, int w, int h);
+void   gfx_target_clear(void);
 
 /* ---- frame ops ---- */
 void   gfx_begin(void);       

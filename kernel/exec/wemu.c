@@ -242,12 +242,21 @@ static HANDLE win_GetModuleHandleA(LPCSTR name) {
 static HANDLE win_LoadLibraryA(LPCSTR name) { return win_GetModuleHandleA(name); }
 static void *wemu_api_find(const char *name);
 
+static UINT32 g_main_imgsz = 0;
+static void *wemu_find_export(UINT64 base, const char *name); /* fwd */
+
 static void *win_GetProcAddress(HANDLE mod, LPCSTR name) {
-    (void)mod;
     if (!name) return 0;
     /* ordinal imports are not supported */
     if ((UINTN)name < 0x10000) return 0;
-    return wemu_api_find(name);
+    /* try main module exports when asking for exe/self */
+    if(mod == (HANDLE)(UINTN)0x400000 || mod == (HANDLE)(UINTN)-1 || mod == 0){
+        void *p = wemu_api_find(name); if(p) return p;
+        return wemu_find_export(g_wemu_image_base, name);
+    }
+    /* builtin modules */
+    void *p = wemu_api_find(name); if(p) return p;
+    return wemu_find_export(g_wemu_image_base, name);
 }
 
 /* ---- strings / misc ---- */
@@ -267,16 +276,65 @@ static char *g_acmdln_ptr;
 static LPCSTR win_GetCommandLineA(void) { return g_cmdline; }
 static char **wemu_p_acmdln(void) { g_acmdln_ptr = g_cmdline; return &g_acmdln_ptr; }
 
+static HANDLE win_GetCurrentProcess(void){ return (HANDLE)(UINTN)-1; }
+static HANDLE win_GetCurrentThread(void){ return (HANDLE)(UINTN)-2; }
+static DWORD  win_GetCurrentProcessId_stub(void){ return 1; }
+static DWORD  win_GetCurrentThreadId_stub(void){ return 1; }
+static void   win_InitializeCriticalSection(void *cs){ if(cs) memset(cs,0,40); }
+static void   win_InitializeCriticalSectionAndSpinCount(void *cs,DWORD sc){ (void)sc; if(cs) memset(cs,0,40); }
+static void   win_EnterCriticalSection(void *cs){ (void)cs; }
+static void   win_LeaveCriticalSection(void *cs){ (void)cs; }
+static void   win_DeleteCriticalSection(void *cs){ (void)cs; }
+static BOOL   win_TryEnterCriticalSection(void *cs){ (void)cs; return WIN_TRUE; }
+static void  *win_SetUnhandledExceptionFilter(void *f){ (void)f; return 0; }
+static BOOL   win_FreeLibrary(HANDLE h){ (void)h; return WIN_TRUE; }
+static HANDLE win_LoadLibraryW(const UINT16 *name){ char a[260]; wemu_w2a(name,a,(int)sizeof(a)); return win_GetModuleHandleA(a); }
+static HANDLE win_GetModuleHandleW(const UINT16 *name){ char a[260]; if(!name) return (HANDLE)(UINTN)0x400000; wemu_w2a(name,a,(int)sizeof(a)); return win_GetModuleHandleA(a); }
+static BOOL   win_SetHandleCount(UINT n){ (void)n; return WIN_TRUE; }
+static UINT   win_GetConsoleCP(void){ return 437; }
+static UINT   win_GetConsoleOutputCP(void){ return 437; }
+static BOOL   win_SetConsoleCP(UINT cp){ (void)cp; return WIN_TRUE; }
+static BOOL   win_SetConsoleOutputCP(UINT cp){ (void)cp; return WIN_TRUE; }
+static BOOL   win_IsProcessorFeaturePresent(DWORD f){ (void)f; return (f==0||f==10)?WIN_TRUE:WIN_FALSE; } /* PF_FLOATING_POINT_PRECISION_ERRATA / PF_XMMI64_INSTRUCTIONS etc */
+
+static int wemu_env_eq(const char *a,const char *b){ if(!a||!b) return 0; while(*a&&*b){ char ca=*a++, cb=*b++; if(ca>='a'&&ca<='z') ca-=32; if(cb>='a'&&cb<='z') cb-=32; if(ca!=cb) return 0; } return *a==0&&*b==0; }
+static const char *wemu_getenv_a(const char *name){
+    if(!name) return 0;
+    if(wemu_env_eq(name,"PATH")) return "C:\\WINDOWS\\system32;C:\\WINDOWS";
+    if(wemu_env_eq(name,"TEMP")||wemu_env_eq(name,"TMP")) return "C:\\WINDOWS\\TEMP";
+    if(wemu_env_eq(name,"USERNAME")||wemu_env_eq(name,"USER")) return "root";
+    if(wemu_env_eq(name,"COMPUTERNAME")) return "STRANGEOS";
+    if(wemu_env_eq(name,"OS")) return "Windows_NT";
+    if(wemu_env_eq(name,"SystemRoot")||wemu_env_eq(name,"WINDIR")) return "C:\\WINDOWS";
+    if(wemu_env_eq(name,"ComSpec")) return "C:\\WINDOWS\\system32\\cmd.exe";
+    if(wemu_env_eq(name,"NUMBER_OF_PROCESSORS")) return "1";
+    if(wemu_env_eq(name,"PROCESSOR_ARCHITECTURE")) return "AMD64";
+    return 0;
+}
 static DWORD win_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD sz) {
-    const char *val = 0;
-    if (name && (name[0]=='P'||name[0]=='p') && (name[1]=='A'||name[1]=='a')) val = "C:\\WINDOWS\\system32;C:\\WINDOWS";
-    else if (name && (name[0]=='T'||name[0]=='t') && (name[1]=='E'||name[1]=='e')) val = "C:\\WINDOWS\\TEMP";
-    if (!val) return 0;
+    const char *val = wemu_getenv_a(name);
+    if (!val) { g_last_error=203; return 0; }
     int n = 0; while (val[n]) n++;
     if ((DWORD)n + 1 > sz) return (DWORD)n + 1;
     for (int i = 0; i <= n; i++) buf[i] = val[i];
     return (DWORD)n;
 }
+static DWORD win_GetEnvironmentVariableW(const UINT16 *name, UINT16 *buf, DWORD sz) {
+    char a[128]; wemu_w2a(name,a,(int)sizeof(a));
+    const char *val = wemu_getenv_a(a);
+    if(!val){ g_last_error=203; return 0; }
+    int n=0; while(val[n]) n++;
+    if((DWORD)n+1 > sz) return (DWORD)n+1;
+    for(int i=0;i<=n;i++) buf[i]=(UINT8)val[i];
+    return (DWORD)n;
+}
+static BOOL win_SetEnvironmentVariableA(LPCSTR name, LPCSTR val){ (void)name; (void)val; return WIN_TRUE; }
+static BOOL win_SetEnvironmentVariableW(const UINT16 *name,const UINT16 *val){ (void)name; (void)val; return WIN_TRUE; }
+static int win_lstrlenW(const UINT16 *s){ int n=0; if(!s) return 0; while(s[n]) n++; return n; }
+static UINT16 *win_lstrcpyW(UINT16 *d,const UINT16 *s){ UINT16*r=d; if(!d||!s) return r; while((*d++=*s++)); return r; }
+static UINT16 *win_lstrcatW(UINT16 *d,const UINT16 *s){ UINT16*p=d; if(!d||!s) return p; while(*d)d++; while((*d++=*s++)); return p; }
+static BOOL win_WriteConsoleW(HANDLE h,const UINT16 *buf,DWORD n,DWORD *wr,void *rsv){ (void)rsv; if(wr)*wr=n; if(!buf) return WIN_TRUE; char tmp[256]; int k=0; for(DWORD i=0;i<n && k<255;i++){ tmp[k++]=(char)(buf[i]&0xFF); if(k>=255) break; } tmp[k]=0; return win_WriteConsoleA(h,tmp,(DWORD)k,wr,0); }
+static BOOL win_ReadConsoleW(HANDLE h,UINT16 *buf,DWORD n,DWORD *rd,void *rsv){ (void)h;(void)rsv; if(rd)*rd=0; if(buf&&n>0) buf[0]=0; return WIN_TRUE; }
 
 static DWORD win_GetFileAttributesA(LPCSTR name) {
     if (!g_root_fs || !name) return 0xFFFFFFFFu;
@@ -930,6 +988,17 @@ static HANDLE win_CreateMutexA(void*,BOOL,LPCSTR);
 static BOOL win_ReleaseMutex(HANDLE);
 static DWORD win_TlsAlloc(void);
 static BOOL win_TlsSetValue(DWORD,void*);
+static void *win_TlsGetValue(DWORD);
+static BOOL win_TlsFree(DWORD);
+static DWORD win_FlsAlloc(void*);
+static void *win_FlsGetValue(DWORD);
+static BOOL win_FlsSetValue(DWORD,void*);
+static BOOL win_FlsFree(DWORD);
+static void win_InitializeSListHead(void*);
+static void win_RtlCaptureContext(void*);
+static void *win_RtlLookupFunctionEntry(UINT64,UINT64*,void*);
+static void *win_RtlVirtualUnwind(DWORD,UINT64,UINT64,void*,void*,void**,UINT64*,void*);
+static void win_RtlUnwindEx(void*,void*,void*,void*,void*,void*);
 static UINTN win_InterlockedIncrement(UINTN*);
 static UINTN win_InterlockedDecrement(UINTN*);
 static UINTN win_InterlockedExchange(UINTN*,UINTN);
@@ -1131,6 +1200,7 @@ static const WemuApi g_api[] = {
     A("kernel32.dll", "CopyFileW",              win_CopyFileW),
     A("kernel32.dll", "GetFileSizeEx",          win_GetFileSizeEx),
     A("kernel32.dll", "SetFilePointerEx",       win_SetFilePointerEx),
+    A("kernel32.dll", "SetFilePointer",         win_SetFilePointer),
     /* Win10 compatibility batch 2 */
     A("user32.dll",   "SetTimer",               (void*)win_SetTimer),
     A("user32.dll",   "KillTimer",              win_KillTimer),
@@ -1205,6 +1275,14 @@ static const WemuApi g_api[] = {
     A("kernel32.dll", "GetProcAddress",     win_GetProcAddress),
     A("kernel32.dll", "GetCommandLineA",    win_GetCommandLineA),
     A("kernel32.dll", "GetEnvironmentVariableA", win_GetEnvironmentVariableA),
+    A("kernel32.dll", "GetEnvironmentVariableW", win_GetEnvironmentVariableW),
+    A("kernel32.dll", "SetEnvironmentVariableA", win_SetEnvironmentVariableA),
+    A("kernel32.dll", "SetEnvironmentVariableW", win_SetEnvironmentVariableW),
+    A("kernel32.dll", "lstrlenW",              win_lstrlenW),
+    A("kernel32.dll", "lstrcpyW",              win_lstrcpyW),
+    A("kernel32.dll", "lstrcatW",              win_lstrcatW),
+    A("kernel32.dll", "WriteConsoleW",         win_WriteConsoleW),
+    A("kernel32.dll", "ReadConsoleW",          win_ReadConsoleW),
     A("kernel32.dll", "OutputDebugStringA", win_OutputDebugStringA),
     A("kernel32.dll", "lstrlenA",           win_lstrlenA),
     A("kernel32.dll", "CloseHandle",        win_CloseHandle),
@@ -1269,7 +1347,10 @@ static const WemuApi g_api[] = {
     A("kernel32.dll", "CompareStringW",         win_CompareStringW),
     /* environment strings + paths */
     A("kernel32.dll", "GetEnvironmentStrings",  win_GetEnvironmentStrings),
+    A("kernel32.dll", "GetEnvironmentStringsA", win_GetEnvironmentStrings),
     A("kernel32.dll", "GetEnvironmentStringsW", win_GetEnvironmentStringsW),
+    A("kernel32.dll", "FreeEnvironmentStringsA", win_FreeEnvironmentStringsA),
+    A("kernel32.dll", "FreeEnvironmentStringsW", win_FreeEnvironmentStringsW),
     A("kernel32.dll", "FreeEnvironmentStringsA",win_FreeEnvironmentStringsA),
     A("kernel32.dll", "FreeEnvironmentStringsW",win_FreeEnvironmentStringsW),
     A("kernel32.dll", "GetCommandLineW",        win_GetCommandLineW),
@@ -1349,13 +1430,26 @@ static const WemuApi g_api[] = {
     A("kernel32.dll", "lstrcpyA",              win_lstrcpyA),
     A("kernel32.dll", "CreateFileA",        win_CreateFileA),
     A("kernel32.dll", "GetFileAttributesA", win_GetFileAttributesA),
-    A("kernel32.dll", "GetCurrentProcess",  win_GetProcessHeap),
-    A("kernel32.dll", "GetCurrentProcessId", win_GetTickCount),
-    A("kernel32.dll", "GetCurrentThreadId", win_GetTickCount),
-    A("kernel32.dll", "InitializeCriticalSection", win_CloseHandle),
-    A("kernel32.dll", "EnterCriticalSection",      win_CloseHandle),
-    A("kernel32.dll", "LeaveCriticalSection",      win_CloseHandle),
-    A("kernel32.dll", "DeleteCriticalSection",     win_CloseHandle),
+    A("kernel32.dll", "GetCurrentProcess",  win_GetCurrentProcess),
+    A("kernel32.dll", "GetCurrentThread",   win_GetCurrentThread),
+    A("kernel32.dll", "GetCurrentProcessId", win_GetCurrentProcessId_stub),
+    A("kernel32.dll", "GetCurrentThreadId", win_GetCurrentThreadId_stub),
+    A("kernel32.dll", "InitializeCriticalSection", win_InitializeCriticalSection),
+    A("kernel32.dll", "InitializeCriticalSectionAndSpinCount", win_InitializeCriticalSectionAndSpinCount),
+    A("kernel32.dll", "EnterCriticalSection",      win_EnterCriticalSection),
+    A("kernel32.dll", "LeaveCriticalSection",      win_LeaveCriticalSection),
+    A("kernel32.dll", "DeleteCriticalSection",     win_DeleteCriticalSection),
+    A("kernel32.dll", "TryEnterCriticalSection",   win_TryEnterCriticalSection),
+    A("kernel32.dll", "SetUnhandledExceptionFilter", win_SetUnhandledExceptionFilter),
+    A("kernel32.dll", "FreeLibrary",        win_FreeLibrary),
+    A("kernel32.dll", "LoadLibraryW",       win_LoadLibraryW),
+    A("kernel32.dll", "GetModuleHandleW",   win_GetModuleHandleW),
+    A("kernel32.dll", "SetHandleCount",     win_SetHandleCount),
+    A("kernel32.dll", "GetConsoleCP",       win_GetConsoleCP),
+    A("kernel32.dll", "GetConsoleOutputCP", win_GetConsoleOutputCP),
+    A("kernel32.dll", "SetConsoleCP",       win_SetConsoleCP),
+    A("kernel32.dll", "SetConsoleOutputCP", win_SetConsoleOutputCP),
+    A("kernel32.dll", "IsProcessorFeaturePresent", win_IsProcessorFeaturePresent),
     A("user32.dll",   "MessageBoxA",        win_MessageBoxA),
     A("user32.dll",   "MessageBoxW",        win_MessageBoxW),
     /* CRT (the api-ms-win-* forwarders are resolved by name, not by DLL) */
@@ -1495,8 +1589,21 @@ static const WemuApi g_api[] = {
     /* more kernel32 */
     A("kernel32.dll", "FreeLibrary",            (void*)win_CloseHandle),
     A("msvcrt.dll",   "__p__acmdln",             (void*)wemu_p_acmdln),
-    A("kernel32.dll", "SetUnhandledExceptionFilter", (void*)wemu_init_ok),
-    A("kernel32.dll", "TlsGetValue",            (void*)win_CloseHandle),
+    A("kernel32.dll", "TlsGetValue",            win_TlsGetValue),
+    A("kernel32.dll", "TlsFree",                win_TlsFree),
+    A("kernel32.dll", "FlsAlloc",               win_FlsAlloc),
+    A("kernel32.dll", "FlsGetValue",            win_FlsGetValue),
+    A("kernel32.dll", "FlsSetValue",            win_FlsSetValue),
+    A("kernel32.dll", "FlsFree",                win_FlsFree),
+    A("kernel32.dll", "InitializeSListHead",    win_InitializeSListHead),
+    A("ntdll.dll",    "RtlCaptureContext",      win_RtlCaptureContext),
+    A("ntdll.dll",    "RtlLookupFunctionEntry", win_RtlLookupFunctionEntry),
+    A("ntdll.dll",    "RtlVirtualUnwind",       win_RtlVirtualUnwind),
+    A("ntdll.dll",    "RtlUnwindEx",            win_RtlUnwindEx),
+    A("kernel32.dll", "RtlCaptureContext",      win_RtlCaptureContext),
+    A("kernel32.dll", "RtlLookupFunctionEntry", win_RtlLookupFunctionEntry),
+    A("kernel32.dll", "RtlVirtualUnwind",       win_RtlVirtualUnwind),
+    A("kernel32.dll", "RtlUnwindEx",            win_RtlUnwindEx),
     A("kernel32.dll", "VirtualProtect",         (void*)wemu_virtualprotect),
     A("kernel32.dll", "VirtualQuery",           (void*)wemu_virtualquery),
 };
@@ -1568,6 +1675,43 @@ typedef struct __attribute__((packed)) {
 #define DIR_IMPORT  1
 #define DIR_BASEREL 5
 #define REL_BASEDIR64 10
+
+typedef struct __attribute__((packed)) {
+    UINT32 Characteristics, TimeDateStamp;
+    UINT16 MajorVersion, MinorVersion;
+    UINT32 Name, Base, NumberOfFunctions, NumberOfNames;
+    UINT32 AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals;
+} ExportDir;
+#ifndef DIR_EXPORT
+#define DIR_EXPORT 0
+#endif
+
+static void *wemu_find_export(UINT64 base, const char *name){
+    if(!base || !name || (UINTN)name < 0x10000) return 0;
+    UINT8 *img=(UINT8*)(UINTN)base;
+    DosHeader *dos=(DosHeader*)img; if(dos->e_magic!=0x5A4D) return 0;
+    UINT8 *nt=img+dos->e_lfanew; if(nt[0]!='P'||nt[1]!='E') return 0;
+    FileHeader *fh=(FileHeader*)(nt+4); OptHeader64 *oh=(OptHeader64*)(nt+4+sizeof(FileHeader));
+    if(oh->Magic!=PE32_MAGIC) return 0;
+    UINT32 exRVA = oh->DataDirectory[DIR_EXPORT].VirtualAddress;
+    UINT32 exSz  = oh->DataDirectory[DIR_EXPORT].Size;
+    if(!exRVA || !exSz) return 0;
+    ExportDir *ex=(ExportDir*)(img+exRVA);
+    UINT32 *names=(UINT32*)(img+ex->AddressOfNames);
+    UINT16 *ords=(UINT16*)(img+ex->AddressOfNameOrdinals);
+    UINT32 *funcs=(UINT32*)(img+ex->AddressOfFunctions);
+    for(UINT32 i=0;i<ex->NumberOfNames;i++){
+        const char *en=(const char*)(img+names[i]);
+        if(ci_eq(en,name)){
+            UINT16 ord=ords[i]; if(ord>=ex->NumberOfFunctions) return 0;
+            UINT32 frva=funcs[ord]; if(!frva) return 0;
+            if(frva>=exRVA && frva<exRVA+exSz) return 0; /* forwarder */
+            return (void*)(img+frva);
+        }
+    }
+    return 0;
+}
+
 
 typedef struct {
     UINT64 entry;
@@ -2252,8 +2396,6 @@ static HANDLE win_GetStockObject(int which){
 }
 static BOOL win_DeleteObject(HANDLE o){(void)o;return WIN_TRUE;}
 
-static UINT32 win_SetBkColor(HANDLE hdc,UINT32 c){(void)hdc;(void)c;return 0xFFFFFFFFu;}
-static UINT32 win_SetTextColor(HANDLE hdc,UINT32 c){(void)hdc;(void)c;return 0;}
 
 static UINT32 wemu_brush_color(HANDLE brush, UINT32 dflt){
     UINT32 v=(UINT32)(UINTN)brush;
@@ -2277,11 +2419,58 @@ static BOOL win_FillRect(HANDLE hdc, const int *rect, HANDLE brush) {
     return WIN_TRUE;
 }
 
+static UINT32 g_wemu_text_col = 0x000000;
+static UINT32 g_wemu_bk_col = 0xFFFFFF;
+static UINT32 win_SetTextColor(HANDLE hdc,UINT32 c){(void)hdc; UINT32 old=g_wemu_text_col; g_wemu_text_col=wemu_colref_to_rgb(c); return old;}
+static UINT32 win_SetBkColor(HANDLE hdc,UINT32 c){(void)hdc; UINT32 old=g_wemu_bk_col; g_wemu_bk_col=wemu_colref_to_rgb(c); return old;}
+
+static const UINT8 g_wemu_font5x7[96][5] = {
+{0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},{0x14,0x7F,0x14,0x7F,0x14},
+{0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},{0x36,0x49,0x55,0x22,0x50},{0x00,0x05,0x03,0x00,0x00},
+{0x00,0x1C,0x22,0x41,0x00},{0x00,0x41,0x22,0x1C,0x00},{0x14,0x08,0x3E,0x08,0x14},{0x08,0x08,0x3E,0x08,0x08},
+{0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x60,0x60,0x00,0x00},{0x20,0x10,0x08,0x04,0x02},
+{0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},
+{0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
+{0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},{0x00,0x36,0x36,0x00,0x00},{0x00,0x56,0x36,0x00,0x00},
+{0x08,0x14,0x22,0x41,0x00},{0x14,0x14,0x14,0x14,0x14},{0x00,0x41,0x22,0x14,0x08},{0x02,0x01,0x51,0x09,0x06},
+{0x32,0x49,0x79,0x41,0x3E},{0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},
+{0x7F,0x41,0x41,0x22,0x1C},{0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},{0x3E,0x41,0x49,0x49,0x7A},
+{0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},
+{0x7F,0x40,0x40,0x40,0x40},{0x7F,0x02,0x0C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
+{0x7F,0x09,0x09,0x09,0x06},{0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},
+{0x01,0x01,0x7F,0x01,0x01},{0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},
+{0x63,0x14,0x08,0x14,0x63},{0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43},{0x00,0x7F,0x41,0x41,0x00},
+{0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x7F,0x00},{0x04,0x02,0x01,0x02,0x04},{0x40,0x40,0x40,0x40,0x40},
+{0x00,0x01,0x02,0x04,0x00},{0x20,0x54,0x54,0x54,0x78},{0x7F,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},
+{0x38,0x44,0x44,0x48,0x7F},{0x38,0x54,0x54,0x54,0x18},{0x08,0x7E,0x09,0x01,0x02},{0x0C,0x52,0x52,0x52,0x3E},
+{0x7F,0x08,0x04,0x04,0x78},{0x00,0x44,0x7D,0x40,0x00},{0x20,0x40,0x44,0x3D,0x00},{0x7F,0x10,0x28,0x44,0x00},
+{0x00,0x41,0x7F,0x40,0x00},{0x7C,0x04,0x18,0x04,0x78},{0x7C,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},
+{0x7C,0x14,0x14,0x14,0x08},{0x08,0x14,0x14,0x18,0x7C},{0x7C,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},
+{0x04,0x3F,0x44,0x40,0x20},{0x3C,0x40,0x40,0x20,0x7C},{0x1C,0x20,0x40,0x20,0x1C},{0x3C,0x40,0x30,0x40,0x3C},
+{0x44,0x28,0x10,0x28,0x44},{0x0C,0x50,0x50,0x50,0x3C},{0x44,0x64,0x54,0x4C,0x44},{0x00,0x08,0x36,0x41,0x00},
+{0x00,0x00,0x7F,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x10,0x08,0x08,0x10,0x08},{0x00,0x00,0x00,0x00,0x00}
+};
+static void wemu_draw_char5x7(WemuWin *win, int x, int y, char c, UINT32 col){
+    if(!win||!win->px) return;
+    unsigned char uc=(unsigned char)c; if(uc<32||uc>127) uc='?';
+    const UINT8 *g=g_wemu_font5x7[uc-32];
+    for(int cx=0;cx<5;cx++){
+        UINT8 bits=g[cx];
+        for(int cy=0;cy<7;cy++){
+            if(bits & (1u<<cy)){
+                int px=x+cx, py=y+cy;
+                if(px>=0&&py>=0&&px<win->w&&py<win->h) win->px[py*win->w+px]=col;
+            }
+        }
+    }
+}
 static BOOL win_TextOutA(HANDLE hdc, int x, int y, LPCSTR s, int len) {
     int i = WEMU_WINDEX(hdc); if (i<0||i>=WEMU_WIN_MAX||!g_wins[i].used||!s) return WIN_FALSE;
-    WemuWin *win=&g_wins[i]; (void)x;(void)y;
+    WemuWin *win=&g_wins[i];
+    if (len < 0) { len=0; while(s[len]) len++; }
+    for(int k=0;k<len && s[k];k++) wemu_draw_char5x7(win, x + k*6, y, s[k], g_wemu_text_col);
     if (win->n_lines < 16) {
-        int k=0; if(len<0){while(s[k])k++;len=k;} k=0; int n=len<79?len:79;
+        int n=len<79?len:79; int k=0;
         while(k<n && s[k]){win->lines[win->n_lines][k]=s[k];k++;} win->lines[win->n_lines][k]=0;
         win->n_lines++;
     }
@@ -2423,8 +2612,21 @@ static BOOL win_SetEvent(HANDLE h){(void)h;return WIN_TRUE;}
 static BOOL win_ResetEvent(HANDLE h){(void)h;return WIN_TRUE;}
 static HANDLE win_CreateMutexA(void *sa,BOOL init,LPCSTR name){(void)sa;(void)init;(void)name;return (HANDLE)(UINTN)0x400;}
 static BOOL win_ReleaseMutex(HANDLE h){(void)h;return WIN_TRUE;}
-static DWORD win_TlsAlloc(void){return 1;}
-static BOOL win_TlsSetValue(DWORD i,void *v){(void)i;(void)v;return WIN_TRUE;}   /* TlsGetValue already stubbed */
+static DWORD g_tls_next = 1;
+static void *g_tls_vals[64];
+static DWORD win_TlsAlloc(void){ DWORD i=g_tls_next++; if(i<64) g_tls_vals[i]=0; return i; }
+static BOOL win_TlsSetValue(DWORD i,void *v){ if(i<64) g_tls_vals[i]=v; return WIN_TRUE; }
+static void *win_TlsGetValue(DWORD i){ if(i<64) return g_tls_vals[i]; return 0; }
+static BOOL win_TlsFree(DWORD i){ if(i<64) g_tls_vals[i]=0; return WIN_TRUE; }
+static DWORD win_FlsAlloc(void *cb){ (void)cb; return win_TlsAlloc(); }
+static BOOL win_FlsSetValue(DWORD i,void *v){ return win_TlsSetValue(i,v); }
+static void *win_FlsGetValue(DWORD i){ return win_TlsGetValue(i); }
+static BOOL win_FlsFree(DWORD i){ return win_TlsFree(i); }
+static void win_InitializeSListHead(void *h){ if(h) memset(h,0,16); }
+static void win_RtlCaptureContext(void *ctx){ if(ctx) memset(ctx,0,1232); }
+static void *win_RtlLookupFunctionEntry(UINT64 pc, UINT64 *base, void *hist){ (void)pc; if(base)*base=0; (void)hist; return 0; }
+static void *win_RtlVirtualUnwind(DWORD type, UINT64 base, UINT64 pc, void *entry, void *ctx, void **handler, UINT64 *est, void *kn){ (void)type;(void)base;(void)pc;(void)entry;(void)ctx; if(handler)*handler=0; if(est)*est=0; (void)kn; return 0; }
+static void win_RtlUnwindEx(void *tgt, void *rip, void *rec, void *ret, void *ctx, void *hist){ (void)tgt;(void)rip;(void)rec;(void)ret;(void)ctx;(void)hist; }
 static UINTN win_InterlockedIncrement(UINTN *p){return __sync_add_and_fetch(p,1);}
 static UINTN win_InterlockedDecrement(UINTN *p){return __sync_sub_and_fetch(p,1);}
 static UINTN win_InterlockedExchange(UINTN *p,UINTN v){return __sync_lock_test_and_set(p,v);}

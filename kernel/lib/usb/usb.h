@@ -29,4 +29,10 @@ int  usb_ready(void);
 int usb_kbd_poll(void);
 int usb_mouse_poll(int *dx, int *dy, int *btn);
 
+int usb_msc_present(void);
+int usb_printer_present(void);
+int usb_xhci_present(void);
+int usb_msc_read(int dev, unsigned int lba, void *buf, unsigned int count);
+int usb_msc_write(int dev, unsigned int lba, const void *buf, unsigned int count);
+
 #endif

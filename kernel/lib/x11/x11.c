@@ -693,11 +693,23 @@ static void handle_request(XClient *c, UINT8 *r, int len){
         for(int i=0;i<ncolors;i++){ wr16(rep+32+i*8+2,c->le,0xFFFF); wr16(rep+32+i*8+4,c->le,0xFFFF); wr16(rep+32+i*8+6,c->le,0xFFFF); }
         send_reply(c,rep,rlen); kfree(rep); break;
     }
-    case 98: /* QueryExtension */ { /* return not present */
+    case 36: /* GrabServer */ case 37: /* UngrabServer */ break;
+    case 42: /* SetInputFocus */ break;
+    case 44: { /* QueryKeymap */ UINT8 rep[40]; memset(rep,0,sizeof(rep)); rep[0]=1; wr16(rep+2,c->le,c->seq); wr32(rep+4,c->le,2); send_reply(c,rep,32+8); break; }
+    case 73: { /* GetImage - stub black image */ UINT8 rep[32]; memset(rep,0,32); rep[0]=1; rep[1]=2; wr16(rep+2,c->le,c->seq); wr32(rep+4,c->le,0); wr32(rep+8,c->le,0); send_reply(c,rep,32); break; }
+    case 97: /* QueryBestSize */ { UINT8 rep[32]; memset(rep,0,32); rep[0]=1; wr16(rep+2,c->le,c->seq); if(len>=12){ wr16(rep+8,c->le,rd16(r+8,c->le)); wr16(rep+10,c->le,rd16(r+10,c->le)); } send_reply(c,rep,32); break; }
+    case 98: { /* QueryExtension */ /* return not present */
         if(len<8) break; UINT16 nlen=rd16(r+4,c->le);
         UINT8 rep[32]; memset(rep,0,32); rep[0]=1; wr16(rep+2,c->le,c->seq); rep[8]=0; rep[9]=0; rep[10]=0;
         send_reply(c,rep,32); (void)nlen; break;
     }
+    case 99: { /* ListExtensions */ UINT8 rep[32]; memset(rep,0,32); rep[0]=1; wr16(rep+2,c->le,c->seq); send_reply(c,rep,32); break; }
+    case 101: { /* GetKeyboardMapping */ UINT8 rep[32]; memset(rep,0,32); rep[0]=1; rep[1]=1; wr16(rep+2,c->le,c->seq); send_reply(c,rep,32); break; }
+    case 104: /* Bell */ break;
+    case 107: /* SetScreenSaver */ case 108: { /* GetScreenSaver */ UINT8 rep[32]; memset(rep,0,32); rep[0]=1; wr16(rep+2,c->le,c->seq); send_reply(c,rep,32); break; }
+    case 115: /* ForceScreenSaver */ break;
+    case 119: { /* GetModifierMapping */ UINT8 rep[32]; memset(rep,0,32); rep[0]=1; rep[1]=1; wr16(rep+2,c->le,c->seq); wr32(rep+4,c->le,2); send_reply(c,rep,32+8); break; }
+    case 127: /* NoOperation */ break;
     default:
         /* ignore unknown requests */
         break;

@@ -130,37 +130,42 @@ static int ft_list_into(FileTree *ft, UINT32 cluster, int parent, int depth,
     return added;
 }
 
- 
+
 static int ft_expand_node(FileTree *ft, int node) {
     if (node < 0 || node >= ft->n_nodes) return 0;
     FtNode *nd = &ft->nodes[node];
     if (!nd->is_dir) return 0;
-     
-    for (int i = node + 1; i < ft->n_nodes; i++)
+    /* already expanded/loaded? */
+    for (int i = node + 1; i < ft->n_nodes; i++) {
         if (ft->nodes[i].parent == node) return 0;
+        if (ft->nodes[i].depth <= nd->depth) break; /* moved past this subtree */
+    }
     if (nd->depth >= FT_MAX_DEPTH) return 0;
 
-     
-    int first_new = ft->n_nodes;
+    /* build children into temp, then splice right after node */
+    static FtNode tmp[FT_MAX_NODES];
+    int old_n = ft->n_nodes;
     ft_list_into(ft, nd->cluster, node, nd->depth + 1, nd->path);
-    int added = ft->n_nodes - first_new;
+    int added = ft->n_nodes - old_n;
     if (added <= 0) return 0;
+    if (added > FT_MAX_NODES) added = FT_MAX_NODES;
+    for (int i = 0; i < added; i++) tmp[i] = ft->nodes[old_n + i];
+    /* remove appended tail */
+    ft->n_nodes = old_n;
+    if (ft->n_nodes + added > FT_MAX_NODES) { added = FT_MAX_NODES - ft->n_nodes; if (added <= 0) return 0; }
 
-    if (first_new > node + 1) {
-         
-        for (int i = first_new - 1; i >= node + 1; i--)
-            ft->nodes[i + added] = ft->nodes[i];
-
-         
-        for (int i = 0; i < added; i++)
-            ft->nodes[node + 1 + i] = ft->nodes[first_new + i];
-
-         
-        for (int i = 0; i < ft->n_nodes; i++) {
-            int par = ft->nodes[i].parent;
-            if (par >= node + 1 && par <= first_new - 1) ft->nodes[i].parent = par + added;
-        }
+    /* shift nodes after insertion point to make room */
+    for (int i = ft->n_nodes - 1; i >= node + 1; i--)
+        ft->nodes[i + added] = ft->nodes[i];
+    /* insert children right after folder */
+    for (int i = 0; i < added; i++)
+        ft->nodes[node + 1 + i] = tmp[i];
+    /* fix parent indices of moved nodes */
+    for (int i = node + 1 + added; i < ft->n_nodes + added; i++) {
+        int par = ft->nodes[i].parent;
+        if (par > node) ft->nodes[i].parent = par + added;
     }
+    ft->n_nodes += added;
     return 1;
 }
 
